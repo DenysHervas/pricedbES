@@ -9,16 +9,20 @@ from dotenv import load_dotenv
 from db import (
     DEFAULT_CATEGORY,
     apply_editor_changes,
+    clear_worksheet_cache,
     export_df_to_excel_bytes,
     get_all_items_df,
+    get_catalog_context,
     get_config,
     upsert_items,
 )
 from parser import (
     BASE_CATEGORIES,
+    MAX_BATCH_INLINE_BYTES,
     DailyQuotaExceededError,
     LocalDocumentParseError,
     get_gemini_model,
+    group_image_batches,
     parse_document,
     parse_images_batch,
 )
@@ -28,6 +32,9 @@ MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 DEFAULT_IMAGE_BATCH_SIZE = 8
 MIN_REQUEST_INTERVAL_SEC = 13.0
 DEFAULT_ADMIN_PASSWORD_PLACEHOLDER = "change_me"
+EMPTY_SUPPLIER_LABEL = "— Без поставщика —"
+MAX_LOGIN_ATTEMPTS = 5
+LOGIN_LOCKOUT_SEC = 60
 
 st.set_page_config(
     page_title="База закупочных цен",
@@ -43,8 +50,8 @@ def _bootstrap_app() -> bool:
 
 
 @st.cache_data(ttl=60, show_spinner="Загрузка данных из Google Таблицы...")
-def load_items_cached() -> pd.DataFrame:
-    return get_all_items_df(include_id=True)
+def load_items_cached(persist_missing_ids: bool = False) -> pd.DataFrame:
+    return get_all_items_df(include_id=True, persist_missing_ids=persist_missing_ids)
 
 
 _bootstrap_app()
@@ -60,6 +67,10 @@ if "uploader_nonce" not in st.session_state:
     st.session_state["uploader_nonce"] = 0
 if "editor_nonce" not in st.session_state:
     st.session_state["editor_nonce"] = 0
+if "login_failed_attempts" not in st.session_state:
+    st.session_state["login_failed_attempts"] = 0
+if "login_lockout_until" not in st.session_state:
+    st.session_state["login_lockout_until"] = 0.0
 
 # ----------------- CORPORATE MINIMALIST CSS -----------------
 st.markdown(
@@ -111,12 +122,18 @@ with st.sidebar:
             st.rerun()
     else:
         st.info("Роль: Юзер")
+        now_ts = time.monotonic()
+        lockout_remaining = int(st.session_state["login_lockout_until"] - now_ts)
         with st.form("admin_login_form", clear_on_submit=True):
             password_input = st.text_input("Пароль админа", type="password")
             login_submitted = st.form_submit_button("Войти", width="stretch")
 
             if login_submitted:
-                if not admin_password_env:
+                if lockout_remaining > 0:
+                    st.error(
+                        f"Слишком много неудачных попыток. Повторите через {lockout_remaining} сек."
+                    )
+                elif not admin_password_env:
                     st.error("Вход запрещен: переменная ADMIN_PASSWORD не задана.")
                 elif admin_password_env == DEFAULT_ADMIN_PASSWORD_PLACEHOLDER:
                     st.error("Вход запрещен: замените шаблонный ADMIN_PASSWORD в .env или Secrets.")
@@ -125,9 +142,25 @@ with st.sidebar:
                     admin_password_env.encode("utf-8"),
                 ):
                     st.session_state["is_admin"] = True
+                    st.session_state["login_failed_attempts"] = 0
+                    st.session_state["login_lockout_until"] = 0.0
                     st.rerun()
                 else:
-                    st.error("Неверный пароль.")
+                    st.session_state["login_failed_attempts"] += 1
+                    attempts = st.session_state["login_failed_attempts"]
+                    if attempts >= MAX_LOGIN_ATTEMPTS:
+                        st.session_state["login_lockout_until"] = (
+                            time.monotonic() + LOGIN_LOCKOUT_SEC
+                        )
+                        st.session_state["login_failed_attempts"] = 0
+                        st.error(
+                            f"Превышено число попыток входа. Блокировка на {LOGIN_LOCKOUT_SEC} сек."
+                        )
+                    else:
+                        time.sleep(min(2.0, 0.5 * attempts))
+                        st.error(
+                            f"Неверный пароль (осталось попыток: {MAX_LOGIN_ATTEMPTS - attempts})."
+                        )
 
         if not admin_password_env:
             st.warning("Переменная ADMIN_PASSWORD не задана. Вход админа отключен.")
@@ -136,6 +169,7 @@ with st.sidebar:
 
     st.divider()
     if st.button("Обновить из Google Таблицы", width="stretch"):
+        clear_worksheet_cache()
         load_items_cached.clear()
         st.session_state["editor_nonce"] += 1
         st.rerun()
@@ -166,17 +200,20 @@ st.title("База закупочных цен")
 st.caption("Корпоративный реестр актуальных закупочных цен поставщиков")
 
 try:
-    full_df = load_items_cached()
+    full_df = load_items_cached(persist_missing_ids=is_admin)
 except Exception as err:
     st.error(f"Не удалось загрузить данные из Google Таблицы: {err}")
     st.stop()
 
 total_items = len(full_df)
-unique_suppliers = (
-    full_df["Поставщик"].dropna().astype(str).str.strip().replace("", pd.NA).dropna().nunique()
+supplier_series = (
+    full_df["Поставщик"].fillna("").astype(str).str.strip()
     if not full_df.empty
-    else 0
+    else pd.Series(dtype="object")
 )
+unique_suppliers = supplier_series.replace("", pd.NA).dropna().nunique() if not full_df.empty else 0
+has_empty_suppliers = bool((supplier_series == "").any()) if not full_df.empty else False
+
 unique_categories = (
     full_df["Категория"].dropna().astype(str).str.strip().replace("", pd.NA).dropna().nunique()
     if not full_df.empty
@@ -192,7 +229,7 @@ if not dates_series.empty:
     missing_mask = parsed_dates.isna()
     if missing_mask.any():
         parsed_dates.loc[missing_mask] = pd.to_datetime(
-            dates_series.loc[missing_mask], dayfirst=True, errors="coerce"
+            dates_series.loc[missing_mask], format="mixed", dayfirst=True, errors="coerce"
         )
     valid_dates = parsed_dates.dropna()
     last_updated = (
@@ -220,6 +257,9 @@ category_options = sorted(
 supplier_options = sorted(
     {str(v).strip() for v in full_df["Поставщик"].dropna() if str(v).strip()}
 )
+supplier_filter_options = (
+    [EMPTY_SUPPLIER_LABEL] + supplier_options if has_empty_suppliers else list(supplier_options)
+)
 currency_options = sorted(
     {str(v).strip() for v in full_df["Валюта"].dropna() if str(v).strip()}
 )
@@ -239,7 +279,7 @@ with filter_cols[1]:
 with filter_cols[2]:
     selected_suppliers = st.multiselect(
         "Поставщик",
-        options=supplier_options,
+        options=supplier_filter_options,
         placeholder="Все поставщики",
     )
 with filter_cols[3]:
@@ -262,9 +302,12 @@ if selected_categories:
         filtered_df["Категория"].fillna("").astype(str).str.strip().isin(selected_categories)
     ]
 if selected_suppliers:
-    filtered_df = filtered_df[
-        filtered_df["Поставщик"].fillna("").astype(str).str.strip().isin(selected_suppliers)
-    ]
+    sup_clean = filtered_df["Поставщик"].fillna("").astype(str).str.strip()
+    wanted_named = [s for s in selected_suppliers if s != EMPTY_SUPPLIER_LABEL]
+    mask = sup_clean.isin(wanted_named)
+    if EMPTY_SUPPLIER_LABEL in selected_suppliers:
+        mask = mask | (sup_clean == "")
+    filtered_df = filtered_df[mask]
 if selected_currencies:
     filtered_df = filtered_df[
         filtered_df["Валюта"].fillna("").astype(str).str.strip().isin(selected_currencies)
@@ -359,6 +402,7 @@ else:
                 *st.session_state["custom_categories"],
             }
         )
+        sorted_all_currencies = sorted({"UAH", "USD", "EUR", "RUB", *currency_options})
 
         editor_column_config = {
             "id": None,
@@ -379,6 +423,11 @@ else:
                 min_value=0.0,
                 format="%.2f",
             ),
+            "Валюта": st.column_config.SelectboxColumn(
+                "Валюта",
+                options=sorted_all_currencies,
+                default="UAH",
+            ),
         }
 
         filter_sig = hashlib.sha256(
@@ -395,22 +444,29 @@ else:
 
         snapshot_key = f"editor_snapshot_{filter_sig}"
         editor_key = f"price_data_editor_{filter_sig}"
+        discarded_unsaved = False
         for stale_key in list(st.session_state.keys()):
-            if (
-                stale_key.startswith("editor_snapshot_")
-                and stale_key != snapshot_key
-            ) or (
-                stale_key.startswith("price_data_editor_")
-                and stale_key != editor_key
-            ):
+            if stale_key.startswith("price_data_editor_") and stale_key != editor_key:
+                stale_state = st.session_state.get(stale_key)
+                if isinstance(stale_state, dict) and (
+                    stale_state.get("edited_rows")
+                    or stale_state.get("added_rows")
+                    or stale_state.get("deleted_rows")
+                ):
+                    discarded_unsaved = True
                 del st.session_state[stale_key]
+            elif stale_key.startswith("editor_snapshot_") and stale_key != snapshot_key:
+                del st.session_state[stale_key]
+
+        if discarded_unsaved:
+            st.warning(
+                "Фильтры были изменены — несохранённые правки в редакторе сброшены. "
+                "Нажимайте «Сохранить изменения» перед сменой фильтров."
+            )
 
         if snapshot_key not in st.session_state:
             snapshot_df = filtered_df.reset_index(drop=True).copy()
-            st.session_state[snapshot_key] = {
-                "df": snapshot_df,
-                "displayed_ids": snapshot_df["id"].tolist() if "id" in snapshot_df.columns else [],
-            }
+            st.session_state[snapshot_key] = {"df": snapshot_df}
 
         editor_base_df = st.session_state[snapshot_key]["df"]
         st.caption(
@@ -426,6 +482,20 @@ else:
             column_config=editor_column_config,
             key=editor_key,
         )
+
+        editor_delta = st.session_state.get(editor_key)
+        pending_edits_count = 0
+        if isinstance(editor_delta, dict):
+            pending_edits_count = (
+                len(editor_delta.get("edited_rows") or {})
+                + len(editor_delta.get("added_rows") or [])
+                + len(editor_delta.get("deleted_rows") or [])
+            )
+        if pending_edits_count > 0:
+            st.info(
+                f"Есть несохранённые правки ({pending_edits_count}). "
+                "Сохраните их перед сменой фильтров."
+            )
 
         if st.button("Сохранить изменения", type="primary"):
             try:
@@ -456,11 +526,12 @@ else:
             f"Активная модель: {get_gemini_model()} (настраивается через GEMINI_MODEL в .env или Secrets)"
         )
 
+        nonce = st.session_state["uploader_nonce"]
         uploaded_files = st.file_uploader(
             "Выберите счета или коммерческие предложения (макс. 20 МБ на файл)",
             type=["pdf", "png", "jpg", "jpeg", "docx", "xlsx"],
             accept_multiple_files=True,
-            key=f"doc_uploader_{st.session_state['uploader_nonce']}",
+            key=f"doc_uploader_{nonce}",
         )
 
         upload_opt_col1, upload_opt_col2, upload_opt_col3 = st.columns([2, 1, 1])
@@ -468,17 +539,20 @@ else:
             selected_upload_supplier = st.selectbox(
                 "Поставщик (локально, не передается в ИИ)",
                 options=["Авто (из документа)", "Указать нового..."] + supplier_options,
+                key=f"upload_supplier_{nonce}",
             )
             new_upload_supplier = ""
             if selected_upload_supplier == "Указать нового...":
                 new_upload_supplier = st.text_input(
                     "Название поставщика",
                     placeholder="Например: ТОВ Електропоставка",
+                    key=f"upload_new_supplier_{nonce}",
                 )
         with upload_opt_col2:
             selected_upload_currency = st.selectbox(
                 "Валюта (локально)",
                 options=["Авто (из документа)", "UAH", "USD", "EUR"],
+                key=f"upload_currency_{nonce}",
             )
         with upload_opt_col3:
             batch_options = [1, 4, 6, 8, 10]
@@ -486,7 +560,7 @@ else:
                 "Скриншотов в пачке",
                 options=batch_options,
                 index=batch_options.index(DEFAULT_IMAGE_BATCH_SIZE),
-                help="Группировка PNG/JPG экономит дневной лимит запросов.",
+                help="Группировка PNG/JPG экономит дневной лимит запросов (до 15 МБ на пачку).",
             )
 
         if st.button(
@@ -522,9 +596,10 @@ else:
                     warnings = []
                     processed_files = []
                     unprocessed_files = []
-                    image_files = []
-                    doc_files = []
+                    image_entries = []
+                    doc_entries = []
 
+                    # Validate metadata lazily without loading all files into RAM at once
                     for uploaded_file in uploaded_files:
                         file_size = getattr(uploaded_file, "size", None)
                         if file_size is not None:
@@ -539,34 +614,52 @@ else:
                                 unprocessed_files.append(uploaded_file.name)
                                 continue
 
-                        file_bytes = uploaded_file.read()
-                        if len(file_bytes) == 0:
-                            errors.append(f"{uploaded_file.name}: файл пустой (0 байт).")
-                            unprocessed_files.append(uploaded_file.name)
-                            continue
-                        if len(file_bytes) > MAX_FILE_SIZE_BYTES:
-                            errors.append(
-                                f"{uploaded_file.name}: размер файла превышает {MAX_FILE_SIZE_MB} МБ."
-                            )
-                            unprocessed_files.append(uploaded_file.name)
-                            continue
-
                         ext = os.path.splitext(uploaded_file.name.lower())[1]
+                        approx_size = file_size if file_size is not None else 0
                         if ext in (".png", ".jpg", ".jpeg"):
-                            image_files.append((file_bytes, uploaded_file.name))
+                            image_entries.append((uploaded_file, approx_size))
                         else:
-                            doc_files.append((file_bytes, uploaded_file.name))
+                            doc_entries.append(uploaded_file)
 
                     tasks = []
-                    for i in range(0, len(image_files), batch_size):
-                        tasks.append(("images", image_files[i : i + batch_size]))
-                    for doc_pair in doc_files:
-                        tasks.append(("doc", [doc_pair]))
+                    for img_batch in group_image_batches(
+                        image_entries,
+                        max_count=batch_size,
+                        max_total_bytes=MAX_BATCH_INLINE_BYTES,
+                    ):
+                        tasks.append(("images", img_batch))
+                    for doc_file in doc_entries:
+                        tasks.append(("doc", [doc_file]))
 
                     total_tasks = len(tasks)
                     progress_bar = st.progress(0, text="Подготовка к обработке документов...")
 
-                    for task_idx, (task_kind, task_payload) in enumerate(tasks):
+                    # Read catalog context ONCE from Google Sheets for the entire run
+                    try:
+                        catalog_context = get_catalog_context() if tasks else None
+                    except Exception as err:
+                        st.error(f"Не удалось прочитать каталог из Google Таблицы: {err}")
+                        st.stop()
+
+                    for task_idx, (task_kind, task_files) in enumerate(tasks):
+                        task_payload = []
+                        for uf in task_files:
+                            raw_bytes = uf.getvalue()
+                            if len(raw_bytes) == 0:
+                                errors.append(f"{uf.name}: файл пустой (0 байт).")
+                                unprocessed_files.append(uf.name)
+                                continue
+                            if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
+                                errors.append(
+                                    f"{uf.name}: размер файла превышает {MAX_FILE_SIZE_MB} МБ."
+                                )
+                                unprocessed_files.append(uf.name)
+                                continue
+                            task_payload.append((raw_bytes, uf.name))
+
+                        if not task_payload:
+                            continue
+
                         task_filenames = [name for _, name in task_payload]
                         label = (
                             f"пачка из {len(task_payload)} изобр."
@@ -605,6 +698,7 @@ else:
                                     images=task_payload,
                                     api_key=api_key,
                                     on_before_api_call=_before_api_call,
+                                    catalog_context=catalog_context,
                                 )
                             else:
                                 doc_bytes, doc_name = task_payload[0]
@@ -613,6 +707,7 @@ else:
                                     filename=doc_name,
                                     api_key=api_key,
                                     on_before_api_call=_before_api_call,
+                                    catalog_context=catalog_context,
                                 )
 
                             if not extracted_items:
@@ -633,6 +728,25 @@ else:
                                 total_added += batch_stats["inserted"]
                                 total_updated += batch_stats["updated"]
 
+                                # Keep in-memory catalog fresh across tasks in the same run
+                                if catalog_context is not None:
+                                    known_names = {n.casefold() for n in catalog_context["names"]}
+                                    known_cats = set(catalog_context["categories"])
+                                    known_sups = set(catalog_context["suppliers"])
+                                    for p in payloads:
+                                        nm = str(p.get("raw_item_name") or "").strip()
+                                        if nm and nm.casefold() not in known_names:
+                                            catalog_context["names"].append(nm)
+                                            known_names.add(nm.casefold())
+                                        ct = str(p.get("category") or "").strip()
+                                        if ct and ct not in known_cats:
+                                            catalog_context["categories"].append(ct)
+                                            known_cats.add(ct)
+                                        sp = str(p.get("supplier") or "").strip()
+                                        if sp and sp not in known_sups:
+                                            catalog_context["suppliers"].append(sp)
+                                            known_sups.add(sp)
+
                             processed_files.extend(task_filenames)
                         except LocalDocumentParseError as err:
                             errors.append(f"{', '.join(task_filenames)}: {err}")
@@ -642,10 +756,8 @@ else:
                                 "Исчерпан дневной лимит запросов Gemini API (RPD). "
                                 "Обработка остановлена, успешно разобранные позиции сохранены."
                             )
-                            for _, remaining_payload in tasks[task_idx:]:
-                                unprocessed_files.extend(
-                                    name for _, name in remaining_payload
-                                )
+                            for _, remaining_files in tasks[task_idx:]:
+                                unprocessed_files.extend(uf.name for uf in remaining_files)
                             break
                         except Exception as err:
                             errors.append(f"{', '.join(task_filenames)}: {err}")

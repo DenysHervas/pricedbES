@@ -3,14 +3,16 @@ import json
 import math
 import os
 import re
+import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import pandas as pd
-from rapidfuzz import process
+from rapidfuzz import fuzz, process
 
 DB_PATH = "google_sheets"
 DEFAULT_CATEGORY = "Без категории"
+FALLBACK_CATEGORY = "Прочее"
 GOOGLE_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
 REQUIRED_COLUMNS = [
@@ -24,6 +26,155 @@ REQUIRED_COLUMNS = [
     "Валюта",
 ]
 SHEET_COLUMNS = ["id"] + REQUIRED_COLUMNS
+
+_WORKSHEET_CACHE_TTL_SEC = 300.0
+_WORKSHEET_CACHE: Dict[Tuple[str, str, str], Tuple[float, Any]] = {}
+_GSHEETS_RETRY_DELAYS = (2.0, 4.0, 8.0)
+
+_CATEGORY_ALIASES = {
+    "арматура і лэп": "Арматура и ЛЭП",
+    "арматура і леп": "Арматура и ЛЭП",
+    "арматура и леп": "Арматура и ЛЭП",
+    "кабельно-провідникова продукція": "Кабельно-проводниковая продукция",
+    "кріплення та витратні матеріали": "Крепеж и расходники",
+    "освітлення": "Освещение",
+    "інше": "Прочее",
+    "без категорії": DEFAULT_CATEGORY,
+}
+
+_UNIT_ALIASES = {
+    "пог.м": "пог. м",
+    "пог м": "пог. м",
+    "п.м": "пог. м",
+    "п.м.": "пог. м",
+    "п/м": "пог. м",
+    "м.п.": "пог. м",
+    "м.п": "пог. м",
+    "м/п": "пог. м",
+    "шт.": "шт",
+    "м.": "м",
+    "кг.": "кг",
+    "т.": "т",
+    "тн": "т",
+    "тн.": "т",
+    "паков": "пак",
+    "паков.": "пак",
+    "пак.": "пак",
+    "уп.": "уп",
+    "упак": "уп",
+    "упак.": "уп",
+    "компл.": "компл",
+    "послуга": "послуга",
+    "услуга": "услуга",
+    "пар.": "пар",
+}
+
+_CURRENCY_ALIASES = {
+    "грн": "UAH",
+    "грн.": "UAH",
+    "uah": "UAH",
+    "₴": "UAH",
+    "usd": "USD",
+    "$": "USD",
+    "дол": "USD",
+    "дол.": "USD",
+    "eur": "EUR",
+    "€": "EUR",
+    "евро": "EUR",
+    "євро": "EUR",
+    "rub": "RUB",
+    "руб": "RUB",
+    "руб.": "RUB",
+    "₽": "RUB",
+}
+
+T = TypeVar("T")
+
+
+def normalize_item_key(name: str) -> str:
+    """Normalizes an item name for exact/near-exact spelling comparison (x/х, decimal ,/., spaces)."""
+    text = str(name or "").strip().casefold()
+    text = re.sub(r"(\d),(\d)", r"\1.\2", text)
+    text = text.replace("x", "х").replace("×", "х")
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def normalize_category(val: Any, default: str = DEFAULT_CATEGORY) -> str:
+    if val is None:
+        return default
+    if not isinstance(val, str) and pd.isna(val):
+        return default
+    text = re.sub(r"\s+", " ", str(val)).strip()
+    if not text:
+        return default
+    return _CATEGORY_ALIASES.get(text.casefold(), text)
+
+
+def normalize_unit(val: Any, default: Optional[str] = "шт") -> Optional[str]:
+    if val is None:
+        return default
+    if not isinstance(val, str) and pd.isna(val):
+        return default
+    text = re.sub(r"\s+", " ", str(val)).strip()
+    if not text:
+        return default
+    return _UNIT_ALIASES.get(text.casefold(), text)
+
+
+def normalize_currency(val: Any, default: str = "") -> str:
+    if val is None:
+        return default
+    if not isinstance(val, str) and pd.isna(val):
+        return default
+    text = re.sub(r"\s+", " ", str(val)).strip()
+    if not text:
+        return default
+    mapped = _CURRENCY_ALIASES.get(text.casefold())
+    if mapped:
+        return mapped
+    return text.upper() if len(text) <= 4 and text.isascii() else text
+
+
+def clear_worksheet_cache() -> None:
+    """Clears the cached gspread worksheet handles."""
+    _WORKSHEET_CACHE.clear()
+
+
+def _is_retryable_gsheets_error(err: Exception) -> bool:
+    resp = getattr(err, "response", None)
+    status_code = getattr(resp, "status_code", None)
+    if status_code in (429, 500, 502, 503, 504):
+        return True
+    msg = str(err).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "429",
+            "quota exceeded",
+            "rate limit",
+            "500",
+            "502",
+            "503",
+            "504",
+            "service unavailable",
+            "temporarily unavailable",
+            "connection reset",
+            "timed out",
+        )
+    )
+
+
+def _with_gsheets_retry(fn: Callable[[], T]) -> T:
+    """Retries transient Google Sheets API errors with short exponential backoff."""
+    for attempt, delay in enumerate(_GSHEETS_RETRY_DELAYS, start=1):
+        try:
+            return fn()
+        except Exception as err:
+            if not _is_retryable_gsheets_error(err):
+                raise
+            time.sleep(delay)
+    return fn()
 
 
 def get_config(key: str, default: str = "") -> str:
@@ -109,31 +260,48 @@ def _get_gspread_client() -> Any:
 def get_worksheet(
     sheet_id: Optional[str] = None,
     worksheet_name: Optional[str] = None,
+    use_cache: bool = True,
 ) -> Any:
-    """Opens the configured Google Sheet worksheet (first sheet by default)."""
+    """Opens the configured Google Sheet worksheet (first sheet by default), with TTL caching."""
     effective_sheet_id = (sheet_id or get_config("GOOGLE_SHEET_ID")).strip()
     if not effective_sheet_id:
         raise ValueError(
             "GOOGLE_SHEET_ID не задан. Укажите ID Google Таблицы в .env или Secrets."
         )
 
-    client = _get_gspread_client()
-    spreadsheet = client.open_by_key(effective_sheet_id)
-
     effective_ws_name = (worksheet_name or get_config("GOOGLE_WORKSHEET_NAME")).strip()
-    if effective_ws_name:
-        try:
-            return spreadsheet.worksheet(effective_ws_name)
-        except Exception as err:
-            if err.__class__.__name__ == "WorksheetNotFound":
-                return spreadsheet.add_worksheet(
-                    title=effective_ws_name,
-                    rows=1000,
-                    cols=len(SHEET_COLUMNS),
-                )
-            raise
+    cred_sig = (
+        os.getenv("GOOGLE_CREDENTIALS_FILE", "").strip()
+        or str(len(os.getenv("GOOGLE_CREDENTIALS_JSON", "")))
+    )
+    cache_key = (effective_sheet_id, effective_ws_name, cred_sig)
+    now = time.monotonic()
 
-    return spreadsheet.sheet1
+    if use_cache and cache_key in _WORKSHEET_CACHE:
+        cached_at, cached_ws = _WORKSHEET_CACHE[cache_key]
+        if now - cached_at < _WORKSHEET_CACHE_TTL_SEC:
+            return cached_ws
+
+    def _open() -> Any:
+        client = _get_gspread_client()
+        spreadsheet = client.open_by_key(effective_sheet_id)
+        if effective_ws_name:
+            try:
+                return spreadsheet.worksheet(effective_ws_name)
+            except Exception as err:
+                if err.__class__.__name__ == "WorksheetNotFound":
+                    return spreadsheet.add_worksheet(
+                        title=effective_ws_name,
+                        rows=1000,
+                        cols=len(SHEET_COLUMNS),
+                    )
+                raise
+        return spreadsheet.sheet1
+
+    ws = _with_gsheets_retry(_open)
+    if use_cache:
+        _WORKSHEET_CACHE[cache_key] = (now, ws)
+    return ws
 
 
 def _parse_human_float(
@@ -193,9 +361,14 @@ def _safe_sheet_float(val: Any) -> Optional[float]:
 def calculate_vat(
     price_no_vat: Optional[float], price_with_vat: Optional[float]
 ) -> Tuple[Optional[float], Optional[float]]:
-    """Calculates missing VAT component with 20% rate."""
+    """Calculates missing VAT component with 20% rate. Rejects negative prices."""
     p_no_vat = _parse_human_float(price_no_vat, "Цена без НДС", allow_nan_as_none=False)
     p_with_vat = _parse_human_float(price_with_vat, "Цена с НДС", allow_nan_as_none=False)
+
+    if p_no_vat is not None and p_no_vat < 0:
+        raise ValueError(f"Цена без НДС не может быть отрицательной: {p_no_vat}.")
+    if p_with_vat is not None and p_with_vat < 0:
+        raise ValueError(f"Цена с НДС не может быть отрицательной: {p_with_vat}.")
 
     if p_with_vat is not None and p_no_vat is None:
         p_no_vat = round(p_with_vat / 1.2, 2)
@@ -257,18 +430,25 @@ def _floats_equal(a: Optional[float], b: Optional[float]) -> bool:
     return abs(a - b) < 1e-6
 
 
-def _ensure_grid_capacity(ws: Any, needed_rows: int) -> None:
+def _ensure_grid_capacity(
+    ws: Any, needed_rows: int, needed_cols: int = len(SHEET_COLUMNS)
+) -> None:
     current_rows = getattr(ws, "row_count", None)
     current_cols = getattr(ws, "col_count", None)
-    if isinstance(current_rows, int) and needed_rows > current_rows:
-        target_rows = max(needed_rows + 100, current_rows * 2)
-        target_cols = (
-            max(current_cols, len(SHEET_COLUMNS))
-            if isinstance(current_cols, int)
-            else len(SHEET_COLUMNS)
+    rows_short = isinstance(current_rows, int) and needed_rows > current_rows
+    cols_short = isinstance(current_cols, int) and needed_cols > current_cols
+    if (rows_short or cols_short) and hasattr(ws, "resize"):
+        target_rows = (
+            max(needed_rows + 100, current_rows * 2)
+            if rows_short and isinstance(current_rows, int)
+            else (current_rows if isinstance(current_rows, int) else max(needed_rows, 100))
         )
-        if hasattr(ws, "resize"):
-            ws.resize(rows=target_rows, cols=target_cols)
+        target_cols = (
+            max(current_cols, needed_cols)
+            if isinstance(current_cols, int)
+            else needed_cols
+        )
+        _with_gsheets_retry(lambda: ws.resize(rows=target_rows, cols=target_cols))
 
 
 def _record_to_sheet_row(rec: Dict[str, Any]) -> List[Any]:
@@ -294,7 +474,7 @@ def _get_cell(row: List[Any], idx: Optional[int]) -> Any:
 def _read_sheet_state(
     ws: Any, persist_missing_ids: bool = True
 ) -> Dict[str, Any]:
-    raw_values: List[List[Any]] = ws.get_all_values()
+    raw_values: List[List[Any]] = _with_gsheets_retry(ws.get_all_values)
     if not raw_values:
         return {
             "records": [],
@@ -350,7 +530,7 @@ def _read_sheet_state(
             "id": parsed_id,
             "updated_at": _clean_str(_get_cell(raw_row, col_map.get("Дата изменения"))),
             "supplier": _clean_str(_get_cell(raw_row, col_map.get("Поставщик"))),
-            "category": _clean_str(
+            "category": normalize_category(
                 _get_cell(raw_row, col_map.get("Категория")), DEFAULT_CATEGORY
             ),
             "item_name": item_name,
@@ -361,7 +541,9 @@ def _read_sheet_state(
             "price_with_vat": _safe_sheet_float(
                 _get_cell(raw_row, col_map.get("Цена с НДС"))
             ),
-            "currency": _clean_str(_get_cell(raw_row, col_map.get("Валюта")), "UAH"),
+            "currency": normalize_currency(
+                _get_cell(raw_row, col_map.get("Валюта")), "UAH"
+            ),
         }
         records.append(rec)
 
@@ -376,12 +558,14 @@ def _read_sheet_state(
             id_backfill_rows.add(rec["sheet_row"])
 
     if persist_missing_ids and id_backfills and has_canonical_header:
-        ws.batch_update(
-            [
-                {"range": f"A{sheet_row}", "values": [[assigned_id]]}
-                for sheet_row, assigned_id in id_backfills
-            ],
-            value_input_option="RAW",
+        _with_gsheets_retry(
+            lambda: ws.batch_update(
+                [
+                    {"range": f"A{sheet_row}", "values": [[assigned_id]]}
+                    for sheet_row, assigned_id in id_backfills
+                ],
+                value_input_option="RAW",
+            )
         )
         id_backfill_rows.clear()
 
@@ -398,35 +582,87 @@ def _rewrite_sheet_full(
     ws: Any, records: List[Dict[str, Any]], prev_row_count: int
 ) -> None:
     matrix = [SHEET_COLUMNS] + [_record_to_sheet_row(r) for r in records]
-    _ensure_grid_capacity(ws, len(matrix))
-    ws.update(
-        values=matrix,
-        range_name=f"A1:I{len(matrix)}",
-        value_input_option="RAW",
+    _ensure_grid_capacity(ws, len(matrix), len(SHEET_COLUMNS))
+    _with_gsheets_retry(
+        lambda: ws.update(
+            values=matrix,
+            range_name=f"A1:I{len(matrix)}",
+            value_input_option="RAW",
+        )
     )
     if prev_row_count > len(matrix):
-        ws.batch_clear([f"A{len(matrix) + 1}:I{prev_row_count}"])
+        _with_gsheets_retry(
+            lambda: ws.batch_clear([f"A{len(matrix) + 1}:I{prev_row_count}"])
+        )
 
 
 def init_db(db_path: str = DB_PATH, worksheet: Optional[Any] = None) -> None:
     """Ensures the Google Sheet has the canonical 9-column header row."""
     ws = worksheet if worksheet is not None else get_worksheet()
-    raw_values = ws.get_all_values()
+    raw_values = _with_gsheets_retry(ws.get_all_values)
     if not raw_values or not any(str(c).strip() for c in raw_values[0]):
-        _ensure_grid_capacity(ws, 1)
-        ws.update(
-            values=[SHEET_COLUMNS],
-            range_name="A1:I1",
-            value_input_option="RAW",
+        _ensure_grid_capacity(ws, 1, len(SHEET_COLUMNS))
+        _with_gsheets_retry(
+            lambda: ws.update(
+                values=[SHEET_COLUMNS],
+                range_name="A1:I1",
+                value_input_option="RAW",
+            )
         )
+
+
+def get_catalog_context(
+    worksheet: Optional[Any] = None,
+) -> Dict[str, List[str]]:
+    """Reads item names, categories, and suppliers from the sheet in a SINGLE API read."""
+    ws = worksheet if worksheet is not None else get_worksheet()
+    state = _read_sheet_state(ws, persist_missing_ids=False)
+    records = state["records"]
+    names = [r["item_name"] for r in records if r["item_name"]]
+    categories = sorted(
+        {
+            r["category"]
+            for r in records
+            if r["category"] and str(r["category"]).strip()
+        }
+    )
+    suppliers = sorted(
+        {
+            r["supplier"]
+            for r in records
+            if r["supplier"] and str(r["supplier"]).strip()
+        }
+    )
+    return {
+        "names": names,
+        "categories": categories,
+        "suppliers": suppliers,
+    }
 
 
 def get_all_item_names(
     db_path: str = DB_PATH, worksheet: Optional[Any] = None
 ) -> List[str]:
-    ws = worksheet if worksheet is not None else get_worksheet()
-    state = _read_sheet_state(ws, persist_missing_ids=False)
-    return [r["item_name"] for r in state["records"] if r["item_name"]]
+    return get_catalog_context(worksheet=worksheet)["names"]
+
+
+def find_fuzzy_candidates_in_list(
+    raw_name: str,
+    existing_names: List[str],
+    limit: int = 5,
+    score_cutoff: float = 70.0,
+) -> List[str]:
+    """Finds matching candidates in an already-loaded list of item names."""
+    if not raw_name or not existing_names:
+        return []
+    matches = process.extract(
+        raw_name,
+        existing_names,
+        scorer=fuzz.WRatio,
+        limit=limit,
+        score_cutoff=score_cutoff,
+    )
+    return [match[0] for match in matches]
 
 
 def get_fuzzy_candidates(
@@ -439,32 +675,23 @@ def get_fuzzy_candidates(
     if not raw_name:
         return []
     all_names = get_all_item_names(db_path=db_path, worksheet=worksheet)
-    if not all_names:
-        return []
-    matches = process.extract(raw_name, all_names, limit=limit, score_cutoff=70)
-    return [match[0] for match in matches]
+    return find_fuzzy_candidates_in_list(raw_name, all_names, limit=limit, score_cutoff=70.0)
 
 
 def get_all_categories(
     db_path: str = DB_PATH, worksheet: Optional[Any] = None
 ) -> List[str]:
-    ws = worksheet if worksheet is not None else get_worksheet()
-    state = _read_sheet_state(ws, persist_missing_ids=False)
-    categories = {
-        r["category"]
-        for r in state["records"]
-        if r["category"] and str(r["category"]).strip()
-    }
-    return sorted(categories)
+    return get_catalog_context(worksheet=worksheet)["categories"]
 
 
 def get_all_items_df(
     db_path: str = DB_PATH,
     include_id: bool = False,
     worksheet: Optional[Any] = None,
+    persist_missing_ids: bool = True,
 ) -> pd.DataFrame:
     ws = worksheet if worksheet is not None else get_worksheet()
-    state = _read_sheet_state(ws, persist_missing_ids=True)
+    state = _read_sheet_state(ws, persist_missing_ids=persist_missing_ids)
     records = sorted(state["records"], key=lambda r: r["id"], reverse=True)
 
     rows_data = [
@@ -536,11 +763,16 @@ def _apply_upsert_in_memory(
     by_name: Dict[str, Dict[str, Any]] = {
         rec["item_name"].casefold(): rec for rec in records
     }
+    by_norm_name: Dict[str, Dict[str, Any]] = {
+        normalize_item_key(rec["item_name"]): rec for rec in records
+    }
     dirty_sheet_rows = set(state["id_backfill_rows"])
     new_records: List[Dict[str, Any]] = []
     inserted = 0
     updated = 0
     last_result = (False, "")
+
+    weak_categories = {"", DEFAULT_CATEGORY, FALLBACK_CATEGORY}
 
     for item_dict in items:
         raw_matched = item_dict.get("matched_existing_name")
@@ -553,21 +785,16 @@ def _apply_upsert_in_memory(
         )
 
         incoming_supplier = str(item_dict.get("supplier") or "").strip()
-        raw_category = item_dict.get("category")
-        incoming_category = str(raw_category).strip() if raw_category is not None else ""
-        if not incoming_category:
-            incoming_category = DEFAULT_CATEGORY
-
-        raw_unit = item_dict.get("unit")
-        unit = str(raw_unit).strip() if raw_unit is not None else ""
-        if not unit:
-            unit = "шт"
+        incoming_category = normalize_category(
+            item_dict.get("category"), DEFAULT_CATEGORY
+        )
+        incoming_unit = normalize_unit(item_dict.get("unit"), default=None)
 
         price_no_vat, price_with_vat = calculate_vat(
             item_dict.get("price_no_vat"), item_dict.get("price_with_vat")
         )
 
-        incoming_currency = str(item_dict.get("currency") or "").strip()
+        incoming_currency = normalize_currency(item_dict.get("currency"), default="")
         raw_updated_at = item_dict.get("updated_at")
         updated_at = (
             str(raw_updated_at).strip()
@@ -577,20 +804,33 @@ def _apply_upsert_in_memory(
 
         existing_rec: Optional[Dict[str, Any]] = None
         if matched_existing_name:
-            existing_rec = by_name.get(matched_existing_name.casefold())
+            existing_rec = by_name.get(matched_existing_name.casefold()) or by_norm_name.get(
+                normalize_item_key(matched_existing_name)
+            )
         if existing_rec is None and raw_name:
-            existing_rec = by_name.get(raw_name.casefold())
+            existing_rec = by_name.get(raw_name.casefold()) or by_norm_name.get(
+                normalize_item_key(raw_name)
+            )
 
         final_name = raw_name if raw_name else (matched_existing_name or "Без названия")
         if existing_rec is None and not raw_name and not matched_existing_name:
             existing_rec = by_name.get(final_name.casefold())
 
         if existing_rec is not None:
-            existing_category = str(existing_rec["category"] or "").strip()
+            existing_category = normalize_category(
+                existing_rec["category"], DEFAULT_CATEGORY
+            )
             existing_supplier = str(existing_rec["supplier"] or "").strip()
-            existing_currency = str(existing_rec["currency"] or "").strip()
+            existing_currency = normalize_currency(
+                existing_rec["currency"], default=""
+            )
+            existing_unit = str(existing_rec["unit"] or "").strip() or "шт"
 
-            if existing_category and existing_category != DEFAULT_CATEGORY:
+            if existing_category not in weak_categories:
+                final_category = existing_category
+            elif incoming_category not in weak_categories:
+                final_category = incoming_category
+            elif existing_category == FALLBACK_CATEGORY:
                 final_category = existing_category
             else:
                 final_category = incoming_category
@@ -599,28 +839,48 @@ def _apply_upsert_in_memory(
             final_currency = (
                 incoming_currency if incoming_currency else (existing_currency or "UAH")
             )
+            final_unit = incoming_unit if incoming_unit else existing_unit
 
-            if price_no_vat is None and price_with_vat is None:
+            has_incoming_price = price_no_vat is not None or price_with_vat is not None
+            if not has_incoming_price:
                 final_price_no_vat = existing_rec["price_no_vat"]
                 final_price_with_vat = existing_rec["price_with_vat"]
             else:
                 final_price_no_vat = price_no_vat
                 final_price_with_vat = price_with_vat
 
-            existing_rec["updated_at"] = updated_at
-            existing_rec["supplier"] = final_supplier
-            existing_rec["category"] = final_category
-            existing_rec["unit"] = unit
-            existing_rec["price_no_vat"] = final_price_no_vat
-            existing_rec["price_with_vat"] = final_price_with_vat
-            existing_rec["currency"] = final_currency
+            metadata_changed = (
+                existing_supplier != final_supplier
+                or existing_rec["category"] != final_category
+                or existing_unit != final_unit
+                or (existing_currency or "UAH") != final_currency
+            )
+            prices_changed = (
+                not _floats_equal(existing_rec["price_no_vat"], final_price_no_vat)
+                or not _floats_equal(existing_rec["price_with_vat"], final_price_with_vat)
+            )
 
-            if existing_rec.get("sheet_row") is not None:
-                dirty_sheet_rows.add(existing_rec["sheet_row"])
-            updated += 1
+            # Skip no-op updates when neither price nor metadata was provided/changed
+            if not has_incoming_price and not metadata_changed:
+                last_result = (False, existing_rec["item_name"])
+                continue
+
+            if has_incoming_price or metadata_changed or prices_changed:
+                existing_rec["updated_at"] = updated_at
+                existing_rec["supplier"] = final_supplier
+                existing_rec["category"] = final_category
+                existing_rec["unit"] = final_unit
+                existing_rec["price_no_vat"] = final_price_no_vat
+                existing_rec["price_with_vat"] = final_price_with_vat
+                existing_rec["currency"] = final_currency
+
+                if existing_rec.get("sheet_row") is not None:
+                    dirty_sheet_rows.add(existing_rec["sheet_row"])
+                updated += 1
             last_result = (False, existing_rec["item_name"])
         else:
             insert_currency = incoming_currency if incoming_currency else "UAH"
+            insert_unit = incoming_unit if incoming_unit else "шт"
             new_rec = {
                 "sheet_row": None,
                 "id": state["next_id"],
@@ -628,7 +888,7 @@ def _apply_upsert_in_memory(
                 "supplier": incoming_supplier,
                 "category": incoming_category,
                 "item_name": final_name,
-                "unit": unit,
+                "unit": insert_unit,
                 "price_no_vat": price_no_vat,
                 "price_with_vat": price_with_vat,
                 "currency": insert_currency,
@@ -637,6 +897,7 @@ def _apply_upsert_in_memory(
             records.append(new_rec)
             new_records.append(new_rec)
             by_name[final_name.casefold()] = new_rec
+            by_norm_name[normalize_item_key(final_name)] = new_rec
             inserted += 1
             last_result = (True, final_name)
 
@@ -675,7 +936,7 @@ def _persist_batch_mutations(
     if new_records:
         start_row = max(state["raw_row_count"], 1) + 1
         end_row = start_row + len(new_records) - 1
-        _ensure_grid_capacity(ws, end_row)
+        _ensure_grid_capacity(ws, end_row, len(SHEET_COLUMNS))
         batch_payload.append(
             {
                 "range": f"A{start_row}:I{end_row}",
@@ -684,7 +945,9 @@ def _persist_batch_mutations(
         )
 
     if batch_payload:
-        ws.batch_update(batch_payload, value_input_option="RAW")
+        _with_gsheets_retry(
+            lambda: ws.batch_update(batch_payload, value_input_option="RAW")
+        )
 
 
 def upsert_items(
@@ -699,7 +962,8 @@ def upsert_items(
     ws = worksheet if worksheet is not None else get_worksheet()
     state = _read_sheet_state(ws, persist_missing_ids=False)
     mutation = _apply_upsert_in_memory(state, items)
-    _persist_batch_mutations(ws, state, mutation)
+    if mutation["dirty_sheet_rows"] or mutation["new_records"] or not state["has_canonical_header"]:
+        _persist_batch_mutations(ws, state, mutation)
     return {"inserted": mutation["inserted"], "updated": mutation["updated"]}
 
 
@@ -715,7 +979,8 @@ def upsert_item(
     ws = worksheet if worksheet is not None else get_worksheet()
     state = _read_sheet_state(ws, persist_missing_ids=False)
     mutation = _apply_upsert_in_memory(state, [item_dict])
-    _persist_batch_mutations(ws, state, mutation)
+    if mutation["dirty_sheet_rows"] or mutation["new_records"] or not state["has_canonical_header"]:
+        _persist_batch_mutations(ws, state, mutation)
     return mutation["last_result"]
 
 
@@ -736,12 +1001,12 @@ def apply_editor_changes(
                 orig_by_id[rid] = {
                     "updated_at": _clean_str(row.get("Дата изменения")),
                     "supplier": _clean_str(row.get("Поставщик")),
-                    "category": _clean_str(row.get("Категория"), DEFAULT_CATEGORY),
+                    "category": normalize_category(row.get("Категория"), DEFAULT_CATEGORY),
                     "item_name": _clean_str(row.get("Наименование позиции")),
                     "unit": _clean_str(row.get("Ед. изм.")),
                     "price_no_vat": _clean_float(row.get("Цена без НДС"), "Цена без НДС"),
                     "price_with_vat": _clean_float(row.get("Цена с НДС"), "Цена с НДС"),
-                    "currency": _clean_str(row.get("Валюта")),
+                    "currency": normalize_currency(row.get("Валюта"), default=""),
                 }
 
     seen_names: Dict[str, str] = {}
@@ -761,19 +1026,27 @@ def apply_editor_changes(
         seen_names[name_key] = item_name
 
         supplier = _clean_str(row.get("Поставщик"))
-        category = _clean_str(row.get("Категория"), DEFAULT_CATEGORY)
-        unit = _clean_str(row.get("Ед. изм."), "шт")
+        category = normalize_category(row.get("Категория"), DEFAULT_CATEGORY)
+        unit = normalize_unit(row.get("Ед. изм."), default="шт") or "шт"
         edit_no_vat = _clean_float(row.get("Цена без НДС"), "Цена без НДС")
         edit_with_vat = _clean_float(row.get("Цена с НДС"), "Цена с НДС")
-        currency = _clean_str(row.get("Валюта"), "UAH")
+        if edit_no_vat is not None and edit_no_vat < 0:
+            raise ValueError(f"Цена без НДС не может быть отрицательной: {edit_no_vat}.")
+        if edit_with_vat is not None and edit_with_vat < 0:
+            raise ValueError(f"Цена с НДС не может быть отрицательной: {edit_with_vat}.")
+        currency = normalize_currency(row.get("Валюта"), default="UAH")
         edit_updated_at = _clean_str(row.get("Дата изменения"))
 
         if rid is not None and rid in orig_by_id:
             kept_ids.add(rid)
             orig = orig_by_id[rid]
             edit_unit_raw = _clean_str(row.get("Ед. изм."))
-            final_unit = edit_unit_raw if edit_unit_raw else ("" if not orig["unit"] else "шт")
-            edit_currency_raw = _clean_str(row.get("Валюта"))
+            final_unit = (
+                (normalize_unit(edit_unit_raw, default=edit_unit_raw) or edit_unit_raw)
+                if edit_unit_raw
+                else ("" if not orig["unit"] else "шт")
+            )
+            edit_currency_raw = normalize_currency(row.get("Валюта"), default="")
             final_currency = (
                 edit_currency_raw
                 if edit_currency_raw
@@ -861,14 +1134,19 @@ def apply_editor_changes(
                 f"Позиция с наименованием «{orig_label}» уже существует в базе данных."
             )
 
+    actual_deleted = 0
+    actual_updated = 0
+
     if deleted_ids or not state["has_canonical_header"]:
         kept_records: List[Dict[str, Any]] = []
         for rec in records:
             if rec["id"] in deleted_ids:
+                actual_deleted += 1
                 continue
             upd = updates_by_id.get(rec["id"])
             if upd is not None:
                 rec.update(upd)
+                actual_updated += 1
             kept_records.append(rec)
 
         for ins in inserts:
@@ -887,13 +1165,15 @@ def apply_editor_changes(
             )
             state["next_id"] += 1
 
-        _rewrite_sheet_full(ws, kept_records, state["raw_row_count"])
+        if actual_deleted > 0 or actual_updated > 0 or inserts or not state["has_canonical_header"]:
+            _rewrite_sheet_full(ws, kept_records, state["raw_row_count"])
     else:
         dirty_sheet_rows = set(state["id_backfill_rows"])
         for rec in records:
             upd = updates_by_id.get(rec["id"])
             if upd is not None:
                 rec.update(upd)
+                actual_updated += 1
                 if rec.get("sheet_row") is not None:
                     dirty_sheet_rows.add(rec["sheet_row"])
 
@@ -915,18 +1195,19 @@ def apply_editor_changes(
             records.append(new_rec)
             new_records.append(new_rec)
 
-        _persist_batch_mutations(
-            ws,
-            state,
-            {
-                "records": records,
-                "dirty_sheet_rows": dirty_sheet_rows,
-                "new_records": new_records,
-            },
-        )
+        if dirty_sheet_rows or new_records:
+            _persist_batch_mutations(
+                ws,
+                state,
+                {
+                    "records": records,
+                    "dirty_sheet_rows": dirty_sheet_rows,
+                    "new_records": new_records,
+                },
+            )
 
     return {
         "inserted": len(inserts),
-        "updated": len(updates_by_id),
-        "deleted": len(deleted_ids),
+        "updated": actual_updated,
+        "deleted": actual_deleted,
     }

@@ -17,16 +17,21 @@ from db import (
     REQUIRED_COLUMNS,
     SHEET_COLUMNS,
     _clean_float,
+    _ensure_grid_capacity,
     _load_service_account_info,
     apply_editor_changes,
     calculate_vat,
     export_df_to_excel_bytes,
     get_all_categories,
     get_all_items_df,
+    get_catalog_context,
     get_config,
     get_fuzzy_candidates,
     get_item_by_name,
     init_db,
+    normalize_category,
+    normalize_currency,
+    normalize_unit,
     upsert_item,
     upsert_items,
 )
@@ -38,12 +43,17 @@ from parser import (
     ExtractedItem,
     InvoiceData,
     LocalDocumentParseError,
+    MatchDecision,
+    MatchDecisionBatch,
     _generate_invoice_data,
     _is_daily_quota_error,
+    _select_candidates_for_text,
     build_system_instruction,
+    extract_chunks_from_xlsx,
     extract_text_from_docx,
     extract_text_from_xlsx,
     get_gemini_model,
+    group_image_batches,
     parse_document,
     parse_images_batch,
 )
@@ -134,13 +144,12 @@ class FakeWorksheet:
         self._trim_trailing_empty()
 
 
-def run_smoke_test():
+def test_core_db_and_vat():
     assert len(REQUIRED_COLUMNS) == 8
     assert len(SHEET_COLUMNS) == 9
     assert "Категория" in REQUIRED_COLUMNS
     assert "Кол-во" not in REQUIRED_COLUMNS
 
-    # 1. Initialize FakeWorksheet & upsert item with price_with_vat only
     ws = FakeWorksheet()
     init_db(worksheet=ws)
     assert ws.get_all_values()[0] == SHEET_COLUMNS
@@ -164,11 +173,11 @@ def run_smoke_test():
     assert row1["price_with_vat"] == 120.0
     assert row1["price_no_vat"] == 100.0
 
-    # 2. Test get_fuzzy_candidates (rapidfuzz)
+    # Fuzzy candidates
     candidates = get_fuzzy_candidates("Кабель силовий ВВГнг 3х2,5", limit=5, worksheet=ws)
     assert "Кабель ВВГнг 3х2.5" in candidates, f"Candidate not found in {candidates}"
 
-    # 3. Upsert with matched_existing_name from Supplier B with price_no_vat only
+    # Upsert with matched_existing_name
     item2 = {
         "supplier": "Поставщик Б",
         "category": "Прочее",
@@ -191,7 +200,7 @@ def run_smoke_test():
     assert row2["price_no_vat"] == 150.0
     assert row2["price_with_vat"] == 180.0
 
-    # 4. In-memory Excel export (no "id" column, 8 columns)
+    # In-memory Excel export
     df_with_id = get_all_items_df(include_id=True, worksheet=ws)
     assert list(df_with_id.columns) == SHEET_COLUMNS
     excel_buf = export_df_to_excel_bytes(df_with_id)
@@ -205,7 +214,8 @@ def run_smoke_test():
     finally:
         wb.close()
 
-    # 5a. Human manual edits in Google Sheet: spaces/commas/NBSP in prices, blank rows, missing id
+
+def test_human_edits_and_readonly_load():
     human_ws = FakeWorksheet(
         initial_rows=[
             SHEET_COLUMNS,
@@ -246,10 +256,17 @@ def run_smoke_test():
             ],
         ]
     )
+
+    # Read-only load (User role) must NEVER write back to Google Sheet
     human_ws.reset_counters()
-    human_df = get_all_items_df(include_id=True, worksheet=human_ws)
+    ro_df = get_all_items_df(include_id=True, worksheet=human_ws, persist_missing_ids=False)
+    assert len(ro_df) == 3
+    assert len(human_ws.write_calls) == 0
+
+    # Admin load (persist_missing_ids=True) backfills missing IDs in 1 batch_update
+    human_ws.reset_counters()
+    human_df = get_all_items_df(include_id=True, worksheet=human_ws, persist_missing_ids=True)
     assert len(human_df) == 3
-    # Backfilled IDs (max existing was 5 -> 6 and 7) written in a single batch_update
     assert len(human_ws.write_calls) == 1
     assert human_ws.write_calls[0][0] == "batch_update"
 
@@ -269,33 +286,54 @@ def run_smoke_test():
     assert tie_row["price_no_vat"] == 250.0
     assert tie_row["currency"] == "UAH"
 
-    # 5b. Case-insensitive Cyrillic upsert
+
+def test_normalization_unit_protection_and_noop_updates():
+    # Normalization helpers
+    assert normalize_category("Арматура і ЛЭП") == "Арматура и ЛЭП"
+    assert normalize_unit("пог.м") == "пог. м"
+    assert normalize_unit("Послуга") == "послуга"
+    assert normalize_unit("паков") == "пак"
+    assert normalize_unit(None, default=None) is None
+    assert normalize_currency("грн.") == "UAH"
+    assert normalize_currency("$") == "USD"
+    assert normalize_currency("€") == "EUR"
+
+    # Case-insensitive & normalized x/х, ,/. Cyrillic upsert
     cyr_ws = FakeWorksheet()
     init_db(worksheet=cyr_ws)
     ins_c1, _ = upsert_item(
-        {"supplier": "П1", "item_name": "Кабель ВВГнг 3х2.5", "price_no_vat": 100.0},
+        {"supplier": "П1", "item_name": "Кабель ВВГнг 3х2.5", "unit": "м", "price_no_vat": 100.0},
         worksheet=cyr_ws,
     )
     ins_c2, _ = upsert_item(
-        {"supplier": "П2", "item_name": "кабель ввгнг 3х2.5", "price_no_vat": 200.0},
+        {"supplier": "П2", "item_name": "кабель ввгнг 3x2,5", "unit": None, "price_no_vat": 200.0},
         worksheet=cyr_ws,
     )
     assert ins_c1 is True and ins_c2 is False
     assert len(get_all_items_df(worksheet=cyr_ws)) == 1
-    cyr_row = get_item_by_name("кабель ввгнг 3х2.5", worksheet=cyr_ws)
+    cyr_row = get_item_by_name("Кабель ВВГнг 3х2.5", worksheet=cyr_ws)
     assert cyr_row["price_no_vat"] == 200.0 and cyr_row["price_with_vat"] == 240.0
+    # REGRESSION: unit="м" MUST NOT be overwritten with "шт" when incoming unit is None!
+    assert cyr_row["unit"] == "м"
 
-    # 5c. calculate_vat with zero prices and human formatting
+    # calculate_vat zero, human format, and negative price rejection
     assert calculate_vat(0.0, None) == (0.0, 0.0)
     assert calculate_vat(None, 0.0) == (0.0, 0.0)
     assert calculate_vat(0.0, 120.0) == (0.0, 120.0)
     assert calculate_vat("1 000,00", None) == (1000.0, 1200.0)
+    for neg_args in ((-10.0, None), (None, -12.0), (-5.0, -6.0)):
+        try:
+            calculate_vat(*neg_args)
+            assert False, f"calculate_vat should reject negative values {neg_args}"
+        except ValueError:
+            pass
 
-    # 5d. Category protection, supplier/currency/price preservation on None, repeated "Без названия"
+    # Category protection, "Прочее" upgradeability, no-op update preserves updated_at
     meta_ws = FakeWorksheet()
     init_db(worksheet=meta_ws)
     upsert_item(
         {
+            "updated_at": "2020-01-01",
             "supplier": "Поставщик USD",
             "category": "Автоматика и защита",
             "item_name": "Автомат 16А",
@@ -308,32 +346,60 @@ def run_smoke_test():
     row_auto = get_item_by_name("Автомат 16А", worksheet=meta_ws)
     assert row_auto["unit"] == "шт"
 
-    upsert_item(
-        {
-            "supplier": None,
-            "category": "Освещение",
-            "item_name": "Автомат 16А",
-            "price_no_vat": None,
-            "price_with_vat": None,
-            "currency": None,
-        },
+    # No-op update (no prices, no changed metadata) must NOT bump updated_at or write to sheet!
+    meta_ws.reset_counters()
+    noop_stats = upsert_items(
+        [
+            {
+                "supplier": None,
+                "category": "Освещение",
+                "item_name": "Автомат 16А",
+                "unit": None,
+                "price_no_vat": None,
+                "price_with_vat": None,
+                "currency": None,
+            }
+        ],
         worksheet=meta_ws,
     )
+    assert noop_stats == {"inserted": 0, "updated": 0}
+    assert len(meta_ws.write_calls) == 0
     row_auto_after = get_item_by_name("Автомат 16А", worksheet=meta_ws)
+    assert row_auto_after["updated_at"] == "2020-01-01"
     assert row_auto_after["category"] == "Автоматика и защита"
     assert row_auto_after["supplier"] == "Поставщик USD"
     assert row_auto_after["currency"] == "USD"
     assert row_auto_after["price_no_vat"] == 10.0
     assert row_auto_after["price_with_vat"] == 12.0
 
+    # Weak category "Прочее" can be upgraded to a specific category
+    upsert_item(
+        {"item_name": "Фонарь LED", "category": "Прочее", "price_no_vat": 50.0},
+        worksheet=meta_ws,
+    )
+    upsert_item(
+        {"item_name": "Фонарь LED", "category": "Освещение", "price_no_vat": 55.0},
+        worksheet=meta_ws,
+    )
+    assert get_item_by_name("Фонарь LED", worksheet=meta_ws)["category"] == "Освещение"
+    # Once specific, "Прочее" must NOT downgrade it
+    upsert_item(
+        {"item_name": "Фонарь LED", "category": "Прочее", "price_no_vat": 60.0},
+        worksheet=meta_ws,
+    )
+    assert get_item_by_name("Фонарь LED", worksheet=meta_ws)["category"] == "Освещение"
+
+    # Repeated "Без названия"
     ins_e1, n_e1 = upsert_item({"item_name": "   ", "price_no_vat": 10.0}, worksheet=meta_ws)
     ins_e2, n_e2 = upsert_item({"item_name": "", "price_no_vat": 25.0}, worksheet=meta_ws)
     assert ins_e1 is True and n_e1 == "Без названия"
     assert ins_e2 is False and n_e2 == "Без названия"
     assert get_item_by_name("Без названия", worksheet=meta_ws)["price_no_vat"] == 25.0
 
-    # 5e. Batch upsert_items: 1 API write call for multiple items + atomic rollback on error
-    batch_ws = FakeWorksheet()
+    # Batch upsert atomicity + grid col resize
+    batch_ws = FakeWorksheet(rows=10, cols=5)
+    _ensure_grid_capacity(batch_ws, 5, len(SHEET_COLUMNS))
+    assert batch_ws.col_count == len(SHEET_COLUMNS)
     init_db(worksheet=batch_ws)
     batch_ws.reset_counters()
     batch_res = upsert_items(
@@ -346,7 +412,7 @@ def run_smoke_test():
         worksheet=batch_ws,
     )
     assert batch_res == {"inserted": 3, "updated": 1}
-    assert len(batch_ws.write_calls) == 1, f"Expected single batch write, got {batch_ws.write_calls}"
+    assert len(batch_ws.write_calls) == 1
     assert get_item_by_name("Пакетный 1", worksheet=batch_ws)["price_no_vat"] == 15.0
 
     batch_ws.reset_counters()
@@ -364,7 +430,6 @@ def run_smoke_test():
     assert len(batch_ws.write_calls) == 0
     assert get_item_by_name("Не должен попасть", worksheet=batch_ws) is None
 
-    # 5f. _clean_float & calculate_vat reject NaN/Inf/bool
     for bad_val in ("nan", "inf", "-inf", float("inf"), float("-inf"), True, [1]):
         try:
             _clean_float(bad_val, "Цена")
@@ -374,7 +439,8 @@ def run_smoke_test():
     assert _clean_float(float("nan"), "Цена") is None
     assert _clean_float("1 250,50", "Цена") == 1250.5
 
-    # 6. apply_editor_changes on filtered subset, rollback on duplicate, no phantom UPDATE
+
+def test_editor_changes_and_concurrency_counts():
     editor_ws = FakeWorksheet()
     init_db(worksheet=editor_ws)
     upsert_items(
@@ -465,6 +531,15 @@ def run_smoke_test():
         pass
     assert len(editor_ws.write_calls) == 0
 
+    # Negative price rejected in editor
+    bad_neg = orig_bolt_only.copy()
+    bad_neg.loc[:, "Цена без НДС"] = -5.0
+    try:
+        apply_editor_changes(orig_bolt_only, bad_neg, worksheet=editor_ws)
+        assert False, "Expected ValueError on negative editor price"
+    except ValueError:
+        pass
+
     # No phantom UPDATE when clearing default unit/currency/one price
     orig_lamp = get_all_items_df(include_id=True, worksheet=editor_ws)
     orig_lamp = orig_lamp[orig_lamp["Наименование позиции"] == "Светильник В"].copy()
@@ -478,7 +553,22 @@ def run_smoke_test():
     assert len(editor_ws.write_calls) == 0
     assert get_item_by_name("Светильник В", worksheet=editor_ws)["updated_at"] == "2020-01-01"
 
-    # 7. get_config and _load_service_account_info
+    # Accurate counts when row was concurrently deleted before Save
+    stale_snapshot = get_all_items_df(include_id=True, worksheet=editor_ws)
+    stale_bolt = stale_snapshot[stale_snapshot["Наименование позиции"] == "Болт М10"].copy()
+    # Admin B deletes Болт М10 first
+    apply_editor_changes(stale_bolt, stale_bolt.iloc[0:0].copy(), worksheet=editor_ws)
+    assert get_item_by_name("Болт М10", worksheet=editor_ws) is None
+    # Admin A edits stale Болт М10 and saves -> actual_updated must be 0, no write
+    stale_bolt_edited = stale_bolt.copy()
+    stale_bolt_edited.loc[:, "Цена без НДС"] = 999.0
+    editor_ws.reset_counters()
+    conc_stats = apply_editor_changes(stale_bolt, stale_bolt_edited, worksheet=editor_ws)
+    assert conc_stats == {"inserted": 0, "updated": 0, "deleted": 0}
+    assert len(editor_ws.write_calls) == 0
+
+
+def test_config_and_credentials():
     fake_st = types.ModuleType("streamlit")
     fake_st.secrets = {
         "TEST_SECRET_KEY": "from_secrets",
@@ -496,7 +586,9 @@ def run_smoke_test():
         sa_info = _load_service_account_info()
         assert sa_info["project_id"] == "demo-proj"
 
-        os.environ["GOOGLE_CREDENTIALS_JSON"] = json.dumps({"type": "service_account", "project_id": "env-json"})
+        os.environ["GOOGLE_CREDENTIALS_JSON"] = json.dumps(
+            {"type": "service_account", "project_id": "env-json"}
+        )
         assert _load_service_account_info()["project_id"] == "env-json"
         os.environ.pop("GOOGLE_CREDENTIALS_JSON", None)
 
@@ -511,23 +603,36 @@ def run_smoke_test():
             os.environ.pop("GOOGLE_CREDENTIALS_FILE", None)
             sa_dir.cleanup()
 
-    # 8. Parser tests with db.get_worksheet patched to FakeWorksheet
+
+def test_parser_matching_retries_and_extractors():
     parser_ws = FakeWorksheet()
     init_db(worksheet=parser_ws)
     upsert_item(
-        {"item_name": "Тестовый кабель", "category": "Спецкатегория", "price_no_vat": 100.0},
+        {
+            "supplier": "KABLEX UKRAINE",
+            "item_name": "Тестовый кабель 3х2.5",
+            "category": "Спецкатегория",
+            "price_no_vat": 100.0,
+        },
         worksheet=parser_ws,
     )
 
     with patch("db.get_worksheet", return_value=parser_ws):
         assert get_all_categories() == ["Спецкатегория"]
+        ctx = get_catalog_context()
+        assert ctx["names"] == ["Тестовый кабель 3х2.5"]
+        assert ctx["suppliers"] == ["KABLEX UKRAINE"]
+
         cat_prompt = build_system_instruction(
-            [f"Товар {i:04d}" for i in range(900)],
-            existing_categories=["Спецкатегория", DEFAULT_CATEGORY],
+            [f"Товар {i:04d}" for i in range(100)],
+            existing_categories=["Спецкатегория", "Арматура і ЛЭП", DEFAULT_CATEGORY],
+            existing_suppliers=["KABLEX UKRAINE"],
         )
         for base_cat in BASE_CATEGORIES:
             assert base_cat in cat_prompt
         assert "Спецкатегория" in cat_prompt
+        assert "Арматура і ЛЭП" not in cat_prompt
+        assert "KABLEX UKRAINE" in cat_prompt
         assert DEFAULT_CATEGORY not in cat_prompt
 
         with patch.dict(os.environ, {}, clear=False):
@@ -547,6 +652,8 @@ def run_smoke_test():
         mock_response = MagicMock()
         mock_response.parsed = InvoiceData(items=mock_items)
 
+        # Verify single Google Sheet read (via get_catalog_context) instead of 2 reads
+        parser_ws.reset_counters()
         with patch("parser.genai.Client") as mock_client_cls, patch.dict(
             os.environ, {"GEMINI_MODEL": "gemini-2.5-flash-lite"}, clear=False
         ):
@@ -559,13 +666,19 @@ def run_smoke_test():
             ]
             result_items = parse_images_batch(imgs, api_key="test_key")
             assert len(result_items) == 3
+            assert parser_ws.read_calls == 1, f"Expected 1 sheet read, got {parser_ws.read_calls}"
             assert mock_client.models.generate_content.call_count == 1
-            assert mock_client.models.generate_content.call_args.kwargs["model"] == "gemini-2.5-flash-lite"
+            assert (
+                mock_client.models.generate_content.call_args.kwargs["model"]
+                == "gemini-2.5-flash-lite"
+            )
 
+        # Retry invokes on_before_api_call on EVERY attempt
         rpm_err = RuntimeError(
             "429 RESOURCE_EXHAUSTED: Quota exceeded for metric: generate_content_free_tier_requests, RequestsPerMinute"
         )
         assert _is_daily_quota_error(rpm_err) is False
+        attempt_hooks = []
         with patch("parser.genai.Client") as mock_client_cls, patch("parser.time.sleep") as mock_sleep:
             mock_client = mock_client_cls.return_value
             mock_client.models.generate_content.side_effect = [rpm_err, mock_response]
@@ -573,11 +686,14 @@ def run_smoke_test():
                 [(b"png-1", "rpm.png")],
                 api_key="test_key",
                 retry_base_delay=2.0,
+                on_before_api_call=lambda: attempt_hooks.append(1),
             )
             assert len(rpm_items) == 3
             assert mock_client.models.generate_content.call_count == 2
+            assert len(attempt_hooks) == 2
             mock_sleep.assert_called_once_with(2.0)
 
+        # Daily quota error stops immediately without retry
         with patch("parser.genai.Client") as mock_client_cls, patch("parser.time.sleep") as mock_sleep:
             mock_client = mock_client_cls.return_value
             mock_client.models.generate_content.side_effect = RuntimeError(
@@ -591,6 +707,7 @@ def run_smoke_test():
             assert mock_client.models.generate_content.call_count == 1
             mock_sleep.assert_not_called()
 
+        # Unsupported extension raises LocalDocumentParseError before creating client
         with patch("parser.genai.Client") as mock_client_cls:
             try:
                 parse_document(b"abc", "bad.exe", api_key="test_key")
@@ -599,51 +716,146 @@ def run_smoke_test():
                 pass
             mock_client_cls.assert_not_called()
 
+        # Two-stage matching when catalog exceeds DIRECT_PROMPT_ITEM_LIMIT
+        large_catalog = {
+            "names": ["Кабель ВВГнг 3х2.5", "Автомат 16А Schneider", "Лампа LED 12Вт"],
+            "categories": ["Освещение"],
+            "suppliers": ["KABLEX UKRAINE"],
+        }
+        stage1_resp = MagicMock()
+        stage1_resp.parsed = InvoiceData(
+            items=[
+                # Exact normalized match (x->х, ,->.) -> resolved locally without LLM
+                ExtractedItem(raw_item_name="Кабель ВВГнг 3x2,5", price_no_vat=90.0),
+                # Fuzzy match -> sent to batched LLM disambiguation
+                ExtractedItem(raw_item_name="Автомат Schneider 16А", price_no_vat=120.0),
+            ]
+        )
+        stage2_resp = MagicMock()
+        stage2_resp.parsed = MatchDecisionBatch(
+            decisions=[MatchDecision(index=1, matched_existing_name="Автомат 16А Schneider")]
+        )
+        with patch("parser.DIRECT_PROMPT_ITEM_LIMIT", 2), patch("parser.genai.Client") as mock_client_cls:
+            mock_client = mock_client_cls.return_value
+            mock_client.models.generate_content.side_effect = [stage1_resp, stage2_resp]
+            two_stage_items = parse_images_batch(
+                [(b"png", "bigdb.png")],
+                api_key="test_key",
+                catalog_context=large_catalog,
+            )
+            assert mock_client.models.generate_content.call_count == 2
+            assert two_stage_items[0].matched_existing_name == "Кабель ВВГнг 3х2.5"
+            assert two_stage_items[1].matched_existing_name == "Автомат 16А Schneider"
+
+    # Dict parsing, unit=None preservation, negative/empty/zero sanitization
     dict_client = MagicMock()
     dict_resp = MagicMock()
     dict_resp.parsed = {
         "items": [
             {
                 "supplier": None,
-                "category": None,
+                "category": "Арматура і ЛЭП",
                 "raw_item_name": "Позиция из dict",
                 "unit": None,
                 "price_no_vat": 50.0,
-                "currency": None,
-            }
+                "currency": "грн",
+            },
+            {
+                "raw_item_name": "Скидка",
+                "price_no_vat": -100.0,
+            },
+            {
+                "raw_item_name": "   ",
+                "price_no_vat": 10.0,
+            },
+            {
+                "raw_item_name": "Бонус нулевой",
+                "price_no_vat": 0.0,
+                "price_with_vat": 0.0,
+            },
         ]
     }
     dict_client.models.generate_content.return_value = dict_resp
     dict_items = _generate_invoice_data(dict_client, ["test"], "sys")
-    assert len(dict_items) == 1
-    assert dict_items[0].category == "Прочее"
-    assert dict_items[0].unit == "шт"
+    assert len(dict_items) == 2
+    assert dict_items[0].category == "Арматура и ЛЭП"
+    assert dict_items[0].unit is None
+    assert dict_items[0].currency == "UAH"
+    assert dict_items[1].raw_item_name == "Бонус нулевой"
+    assert dict_items[1].price_no_vat is None and dict_items[1].price_with_vat is None
 
-    # DOCX & XLSX extraction checks
+    # MAX_TOKENS truncation error message
+    trunc_client = MagicMock()
+    trunc_resp = MagicMock()
+    trunc_resp.parsed = None
+    trunc_resp.text = '{"items": [{"raw_item_name": "обрезано'
+    trunc_cand = MagicMock()
+    trunc_cand.finish_reason = "MAX_TOKENS"
+    trunc_resp.candidates = [trunc_cand]
+    trunc_client.models.generate_content.return_value = trunc_resp
+    try:
+        _generate_invoice_data(trunc_client, ["test"], "sys")
+        assert False, "Expected RuntimeError on truncated JSON"
+    except RuntimeError as err:
+        assert "обрезан" in str(err)
+
+    # Batch grouping by count AND total byte size
+    entries = [("img1", 6_000_000), ("img2", 6_000_000), ("img3", 6_000_000), ("img4", 6_000_000)]
+    batches = group_image_batches(entries, max_count=8, max_total_bytes=15_000_000)
+    assert batches == [["img1", "img2"], ["img3", "img4"]]
+
+    # Pre-filtering candidates for text documents
+    big_names = [f"Товар номер {i}" for i in range(600)] + ["Кабель ВВГнг 3х2.5"]
+    picked = _select_candidates_for_text("Позиция | Кабель ВВГнг 3x2,5 | 100", big_names, max_candidates=20)
+    assert "Кабель ВВГнг 3х2.5" in picked and len(picked) <= 20
+
+    # DOCX extraction: preserves true paragraph/table order AND nested tables
     docx_buf = io.BytesIO()
     doc = Document()
     doc.sections[0].header.paragraphs[0].text = "ООО Поставщик Шапка"
     doc.sections[0].footer.paragraphs[0].text = "Подвал документа"
-    tbl = doc.add_table(rows=1, cols=3)
-    merged_cell = tbl.cell(0, 0).merge(tbl.cell(0, 1))
+    doc.add_paragraph("Раздел 1: USD без НДС")
+    tbl1 = doc.add_table(rows=1, cols=3)
+    merged_cell = tbl1.cell(0, 0).merge(tbl1.cell(0, 1))
     merged_cell.text = "Объединенная"
-    tbl.cell(0, 2).text = "Значение"
+    tbl1.cell(0, 2).text = "Значение"
+    nested = tbl1.cell(0, 2).add_table(rows=1, cols=2)
+    nested.cell(0, 0).text = "ВложеннаяЯчейка"
+    nested.cell(0, 1).text = "999"
+    doc.add_paragraph("Раздел 2: UAH с НДС")
+    tbl2 = doc.add_table(rows=1, cols=2)
+    tbl2.cell(0, 0).text = "Позиция2"
+    tbl2.cell(0, 1).text = "500"
     doc.save(docx_buf)
+
     docx_text = extract_text_from_docx(docx_buf.getvalue())
     assert "ООО Поставщик Шапка" in docx_text
     assert "Подвал документа" in docx_text
     assert docx_text.count("Объединенная") == 1
+    assert "ВложеннаяЯчейка | 999" in docx_text
+    assert docx_text.index("Раздел 1") < docx_text.index("Объединенная") < docx_text.index("Раздел 2") < docx_text.index("Позиция2")
 
+    # XLSX extraction: trims trailing empties and chunks large sheets
     xlsx_buf = io.BytesIO()
     wb_src = openpyxl.Workbook()
     ws_src = wb_src.active
-    ws_src.append(["Наименование", "Цена"])
-    ws_src.append(["Кабель", 123.45])
+    ws_src.append(["Наименование", "Цена", None, None, None])
+    for i in range(1, 10):
+        ws_src.append([f"Кабель {i}", 100.0 + i, None, None, None])
     wb_src.save(xlsx_buf)
     wb_src.close()
-    assert "Кабель | 123.45" in extract_text_from_xlsx(xlsx_buf.getvalue())
 
-    # 9. migrate_sqlite_to_gsheets single-batch upload ignoring legacy quantity column
+    xlsx_text = extract_text_from_xlsx(xlsx_buf.getvalue())
+    assert "Кабель 1 | 101" in xlsx_text
+    assert "101 | " not in xlsx_text
+
+    chunks = extract_chunks_from_xlsx(xlsx_buf.getvalue(), max_rows_per_chunk=5)
+    assert len(chunks) >= 2
+    assert "Наименование | Цена" in chunks[0]
+    assert "Наименование | Цена" in chunks[1]
+
+
+def test_migration_and_overwrite_protection():
     with tempfile.TemporaryDirectory() as tmp_dir:
         mig_sqlite = os.path.join(tmp_dir, "legacy_local.db")
         conn = sqlite3.connect(mig_sqlite)
@@ -671,13 +883,14 @@ def run_smoke_test():
                     price_no_vat, price_with_vat, currency
                 ) VALUES
                 ('2026-12-01', 'Поставщик 1', 'Освещение', 'Лампа 1', 'шт', 10, 100.0, 120.0, 'UAH'),
-                ('2026-12-02', 'Поставщик 2', 'Прочее', 'Кабель 2', 'м', 50, 200.0, 240.0, 'EUR')
+                ('2026-12-02', 'Поставщик 2', 'Арматура і ЛЭП', 'Кабель 2', 'пог.м', 50, 200.0, 240.0, 'EUR')
                 """
             )
             conn.commit()
         finally:
             conn.close()
 
+        # Succeeds on empty worksheet
         mig_ws = FakeWorksheet()
         mig_stats = migrate_sqlite_to_gsheets(sqlite_path=mig_sqlite, worksheet=mig_ws)
         assert mig_stats == {"read": 2, "uploaded": 2}
@@ -687,8 +900,33 @@ def run_smoke_test():
         assert migrated_grid[0] == SHEET_COLUMNS
         assert len(migrated_grid) == 3
         assert get_item_by_name("Лампа 1", worksheet=mig_ws)["price_with_vat"] == 120.0
-        assert get_item_by_name("Кабель 2", worksheet=mig_ws)["currency"] == "EUR"
+        cable2 = get_item_by_name("Кабель 2", worksheet=mig_ws)
+        assert cable2["currency"] == "EUR"
+        assert cable2["category"] == "Арматура и ЛЭП"
+        assert cable2["unit"] == "пог. м"
 
+        # Refuses to overwrite non-empty worksheet unless overwrite=True
+        try:
+            migrate_sqlite_to_gsheets(sqlite_path=mig_sqlite, worksheet=mig_ws, overwrite=False)
+            assert False, "Expected RuntimeError when overwriting non-empty sheet without overwrite=True"
+        except RuntimeError:
+            pass
+
+        # Succeeds when overwrite=True is explicitly provided
+        forced_stats = migrate_sqlite_to_gsheets(
+            sqlite_path=mig_sqlite, worksheet=mig_ws, overwrite=True
+        )
+        assert forced_stats == {"read": 2, "uploaded": 2}
+
+
+def run_smoke_test():
+    test_core_db_and_vat()
+    test_human_edits_and_readonly_load()
+    test_normalization_unit_protection_and_noop_updates()
+    test_editor_changes_and_concurrency_counts()
+    test_config_and_credentials()
+    test_parser_matching_retries_and_extractors()
+    test_migration_and_overwrite_protection()
     print("SMOKE TEST PASSED SUCCESSFULLY")
 
 

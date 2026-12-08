@@ -12,7 +12,11 @@ from db import (
     _parse_row_id,
     _record_to_sheet_row,
     _safe_sheet_float,
+    _with_gsheets_retry,
     get_worksheet,
+    normalize_category,
+    normalize_currency,
+    normalize_unit,
 )
 
 DEFAULT_SQLITE_PATH = "prices.db"
@@ -65,12 +69,12 @@ def read_sqlite_items(sqlite_path: str = DEFAULT_SQLITE_PATH) -> List[Dict[str, 
                 "id": parsed_id,
                 "updated_at": str(row["updated_at"] or "").strip(),
                 "supplier": str(row["supplier"] or "").strip(),
-                "category": str(row["category"] or "").strip() or DEFAULT_CATEGORY,
+                "category": normalize_category(row["category"], DEFAULT_CATEGORY),
                 "item_name": item_name,
-                "unit": str(row["unit"] or "").strip() or "шт",
+                "unit": normalize_unit(row["unit"], default="шт") or "шт",
                 "price_no_vat": _safe_sheet_float(row["price_no_vat"]),
                 "price_with_vat": _safe_sheet_float(row["price_with_vat"]),
-                "currency": str(row["currency"] or "").strip() or "UAH",
+                "currency": normalize_currency(row["currency"], default="UAH"),
             }
             if key in records_by_name:
                 if records_by_name[key]["id"] is not None:
@@ -98,8 +102,12 @@ def migrate_sqlite_to_gsheets(
     sheet_id: Optional[str] = None,
     worksheet_name: Optional[str] = None,
     worksheet: Optional[Any] = None,
+    overwrite: bool = False,
 ) -> Dict[str, int]:
-    """Uploads all items and headers from SQLite to Google Sheets in a single batch call."""
+    """
+    Uploads all items and headers from SQLite to Google Sheets in a single batch call.
+    Refuses to overwrite a non-empty Google Sheet unless overwrite=True (--force).
+    """
     records = read_sqlite_items(sqlite_path)
     ws = (
         worksheet
@@ -107,18 +115,32 @@ def migrate_sqlite_to_gsheets(
         else get_worksheet(sheet_id=sheet_id, worksheet_name=worksheet_name)
     )
 
-    existing_values = ws.get_all_values()
+    existing_values = _with_gsheets_retry(ws.get_all_values)
     prev_row_count = len(existing_values)
+    existing_data_rows = sum(
+        1 for row in existing_values[1:] if any(str(c).strip() for c in row)
+    )
+    if existing_data_rows > 0 and not overwrite:
+        raise RuntimeError(
+            f"Целевая Google Таблица уже содержит {existing_data_rows} записей "
+            f"(в SQLite: {len(records)}). Чтобы предотвратить потерю данных, "
+            "перезапись заблокирована. Передайте флаг --force (или overwrite=True), "
+            "если вы точно хотите полностью заменить данные в таблице."
+        )
 
     matrix = [SHEET_COLUMNS] + [_record_to_sheet_row(r) for r in records]
-    _ensure_grid_capacity(ws, len(matrix))
-    ws.update(
-        values=matrix,
-        range_name=f"A1:I{len(matrix)}",
-        value_input_option="RAW",
+    _ensure_grid_capacity(ws, len(matrix), len(SHEET_COLUMNS))
+    _with_gsheets_retry(
+        lambda: ws.update(
+            values=matrix,
+            range_name=f"A1:I{len(matrix)}",
+            value_input_option="RAW",
+        )
     )
     if prev_row_count > len(matrix):
-        ws.batch_clear([f"A{len(matrix) + 1}:I{prev_row_count}"])
+        _with_gsheets_retry(
+            lambda: ws.batch_clear([f"A{len(matrix) + 1}:I{prev_row_count}"])
+        )
 
     return {"read": len(records), "uploaded": len(records)}
 
@@ -143,12 +165,18 @@ def main() -> None:
         default=None,
         help="Название листа (если не указано, используется первый лист или GOOGLE_WORKSHEET_NAME)",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Принудительно перезаписать непустую Google Таблицу (ОПАСНО: удалит все текущие данные в листе).",
+    )
     args = parser.parse_args()
 
     stats = migrate_sqlite_to_gsheets(
         sqlite_path=args.sqlite,
         sheet_id=args.sheet_id,
         worksheet_name=args.worksheet,
+        overwrite=args.force,
     )
     print(
         f"Миграция завершена: прочитано из SQLite {stats['read']}, "
