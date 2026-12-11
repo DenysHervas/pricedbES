@@ -16,6 +16,7 @@ from db import (
     get_worksheet,
     normalize_category,
     normalize_currency,
+    normalize_supplier,
     normalize_unit,
 )
 
@@ -68,7 +69,7 @@ def read_sqlite_items(sqlite_path: str = DEFAULT_SQLITE_PATH) -> List[Dict[str, 
             rec = {
                 "id": parsed_id,
                 "updated_at": str(row["updated_at"] or "").strip(),
-                "supplier": str(row["supplier"] or "").strip(),
+                "supplier": normalize_supplier(row["supplier"]),
                 "category": normalize_category(row["category"], DEFAULT_CATEGORY),
                 "item_name": item_name,
                 "unit": normalize_unit(row["unit"], default="шт") or "шт",

@@ -14,6 +14,10 @@ from docx import Document
 
 from db import (
     DEFAULT_CATEGORY,
+    DEFAULT_COLUMN_WIDTHS,
+    DELETE_COLUMN,
+    MAX_COLUMN_WIDTH_PX,
+    MIN_COLUMN_WIDTH_PX,
     REQUIRED_COLUMNS,
     SHEET_COLUMNS,
     _clean_float,
@@ -28,10 +32,13 @@ from db import (
     get_config,
     get_fuzzy_candidates,
     get_item_by_name,
+    get_ui_column_widths,
     init_db,
     normalize_category,
     normalize_currency,
+    normalize_supplier,
     normalize_unit,
+    save_ui_column_widths,
     upsert_item,
     upsert_items,
 )
@@ -919,6 +926,134 @@ def test_migration_and_overwrite_protection():
         assert forced_stats == {"read": 2, "uploaded": 2}
 
 
+def test_supplier_normalization_and_ui_widths_and_delete_col():
+    # 1. Supplier normalization: full Ukrainian LLC forms + typos + guillemets -> ТОВ
+    assert (
+        normalize_supplier('ТОВАРИСТВО З ОБМЕЖЕНОЮ ВІДПОВІДАЛЬНІСТЮ "АЛІТ"')
+        == 'ТОВ "АЛІТ"'
+    )
+    assert (
+        normalize_supplier('ТОВАРИВСТВО З ОБМЕЖЕННОЮ ВІДПОВІДАЛЬНОСТЬЮ "ТЕСТ"')
+        == 'ТОВ "ТЕСТ"'
+    )
+    assert (
+        normalize_supplier('ТОВАРЕЦТВО З ОБМЕЖЕНОЮ ВІДПОВІДАЛЬНІСТЮ "КАБЛЕКС-УКРАЇНА"')
+        == 'ТОВ "КАБЛЕКС-УКРАЇНА"'
+    )
+    assert (
+        normalize_supplier('Товариство з обмеженою відповідальністю "Вольта-А"')
+        == 'ТОВ "Вольта-А"'
+    )
+    assert normalize_supplier("ТОВ «АЛЬФАМЕТ КОМПАНІ»") == 'ТОВ "АЛЬФАМЕТ КОМПАНІ"'
+    assert normalize_supplier('ТзОВ "Захід"') == 'ТОВ "Захід"'
+    assert normalize_supplier('т.о.в. "Енерго"') == 'ТОВ "Енерго"'
+    assert normalize_supplier("АВТОТОВАРИ") == "АВТОТОВАРИ"
+    assert normalize_supplier("KABLEX UKRAINE") == "KABLEX UKRAINE"
+    assert normalize_supplier("") == ""
+    assert normalize_supplier(None) == ""
+
+    # ExtractedItem automatically normalizes supplier
+    ex = ExtractedItem(
+        supplier='ТОВАРИСТВО З ОБМЕЖЕНОЮ ВІДПОВІДАЛЬНІСТЮ "ФЕНІКС КОНТАКТ"',
+        raw_item_name="Клемма 1",
+        price_no_vat=100.0,
+    )
+    assert ex.supplier == 'ТОВ "ФЕНІКС КОНТАКТ"'
+
+    # 2. Editor: checkbox row deletion + blank trailing row ignore + supplier normalization + no phantom unit update
+    ws = FakeWorksheet(
+        initial_rows=[
+            SHEET_COLUMNS,
+            [
+                "1",
+                "2026-12-01",
+                'ТОВАРИСТВО З ОБМЕЖЕНОЮ ВІДПОВІДАЛЬНІСТЮ "АЛІТ"',
+                "Освещение",
+                "Лампа 1",
+                "пог.м",
+                "100",
+                "120",
+                "UAH",
+            ],
+            [
+                "2",
+                "2026-12-01",
+                "Металопрокат",
+                "Прочее",
+                "Позиция на удаление",
+                "шт",
+                "50",
+                "60",
+                "UAH",
+            ],
+            [
+                "3",
+                "2026-12-01",
+                "KABLEX UKRAINE",
+                "Кабельно-проводниковая продукция",
+                "Кабель неизменный",
+                "пог.м",
+                "200",
+                "240",
+                "UAH",
+            ],
+        ]
+    )
+    base_df = get_all_items_df(include_id=True, worksheet=ws, persist_missing_ids=False)
+    # Read already shows normalized ТОВ
+    assert 'ТОВ "АЛІТ"' in set(base_df["Поставщик"])
+
+    edited_df = base_df.copy()
+    edited_df.insert(1, DELETE_COLUMN, False)
+    # Mark row 2 for deletion via checkbox
+    edited_df.loc[edited_df["Наименование позиции"] == "Позиция на удаление", DELETE_COLUMN] = True
+    # Edit row 1 supplier with full LLC string -> must normalize to ТОВ
+    edited_df.loc[
+        edited_df["Наименование позиции"] == "Лампа 1", "Поставщик"
+    ] = 'ТОВАРИВСТВО З ОБМЕЖЕННОЮ ВІДПОВІДАЛЬНОСТЬЮ "НОВИЙ"'
+    # Add an accidental completely blank row at the bottom -> must be silently ignored
+    edited_df.loc[int(edited_df.index.max()) + 1] = {
+        "id": float("nan"),
+        DELETE_COLUMN: False,
+        "Дата изменения": "",
+        "Поставщик": "",
+        "Категория": DEFAULT_CATEGORY,
+        "Наименование позиции": "",
+        "Ед. изм.": "",
+        "Цена без НДС": float("nan"),
+        "Цена с НДС": float("nan"),
+        "Валюта": "UAH",
+    }
+
+    stats = apply_editor_changes(base_df, edited_df, worksheet=ws)
+    # Only row 1 updated (row 3 with "пог.м" must NOT trigger phantom update!), row 2 deleted
+    assert stats == {"inserted": 0, "updated": 1, "deleted": 1}, f"Unexpected stats: {stats}"
+    assert get_item_by_name("Позиция на удаление", worksheet=ws) is None
+    assert get_item_by_name("Лампа 1", worksheet=ws)["supplier"] == 'ТОВ "НОВИЙ"'
+    assert get_item_by_name("Кабель неизменный", worksheet=ws)["updated_at"] == "2026-12-01"
+
+    # 3. Persistent UI column widths save/load/clamping
+    settings_ws = FakeWorksheet(rows=20, cols=2)
+    assert get_ui_column_widths(worksheet=settings_ws) == DEFAULT_COLUMN_WIDTHS
+
+    saved = save_ui_column_widths(
+        {
+            "Поставщик": 310,
+            "Наименование позиции": 520,
+            "Валюта": 10,  # below min -> clamped
+            "Категория": 5000,  # above max -> clamped
+        },
+        worksheet=settings_ws,
+    )
+    assert saved["Поставщик"] == 310
+    assert saved["Наименование позиции"] == 520
+    assert saved["Валюта"] == MIN_COLUMN_WIDTH_PX
+    assert saved["Категория"] == MAX_COLUMN_WIDTH_PX
+
+    loaded = get_ui_column_widths(worksheet=settings_ws)
+    assert loaded == saved
+
+
 def run_smoke_test():
     test_core_db_and_vat()
     test_human_edits_and_readonly_load()
@@ -927,6 +1062,7 @@ def run_smoke_test():
     test_config_and_credentials()
     test_parser_matching_retries_and_extractors()
     test_migration_and_overwrite_protection()
+    test_supplier_normalization_and_ui_widths_and_delete_col()
     print("SMOKE TEST PASSED SUCCESSFULLY")
 
 

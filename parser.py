@@ -24,6 +24,7 @@ from db import (
     normalize_category,
     normalize_currency,
     normalize_item_key,
+    normalize_supplier,
     normalize_unit,
 )
 
@@ -131,10 +132,8 @@ class ExtractedItem(BaseModel):
     @field_validator("supplier", mode="before")
     @classmethod
     def _normalize_supplier(cls, v: object) -> Optional[str]:
-        if v is None:
-            return None
-        text = str(v).strip()
-        return text if text else None
+        cleaned = normalize_supplier(v)
+        return cleaned if cleaned else None
 
     @field_validator("category", mode="before")
     @classmethod
@@ -417,7 +416,7 @@ def build_system_instruction(
     suppliers_block = ""
     if existing_suppliers:
         clean_suppliers = sorted(
-            {str(s).strip() for s in existing_suppliers if s and str(s).strip()}
+            {normalize_supplier(s) for s in existing_suppliers if normalize_supplier(s)}
         )[:200]
         if clean_suppliers:
             suppliers_block = (
@@ -431,7 +430,7 @@ def build_system_instruction(
         "Ты — профессиональный эксперт по обработке счетов, коммерческих предложений и накладных.\n"
         "Твоя задача — извлечь все товарные позиции из переданного документа.\n\n"
         "Правила извлечения:\n"
-        "1. supplier: название поставщика/продавца (из шапки или реквизитов документа). Если на скриншоте или в документе нет названия поставщика — ОБЯЗАТЕЛЬНО верни null и НЕ придумывай заглушки вроде «Не указан», «Продавец» или «Поставщик».\n"
+        "1. supplier: название поставщика/продавца (из шапки или реквизитов документа). Всегда сокращай «Товариство з обмеженою відповідальністю» (и «ТзОВ») до короткого «ТОВ» (например: ТОВ \"АЛІТ\"). Если на скриншоте или в документе нет названия поставщика — ОБЯЗАТЕЛЬНО верни null и НЕ придумывай заглушки вроде «Не указан», «Продавец» или «Поставщик».\n"
         "2. category: наиболее подходящая категория СТРОГО из списка категорий ниже (или 'Прочее', если ничего не подходит).\n"
         "3. raw_item_name: оригинальное наименование товара из документа.\n"
         "4. matched_existing_name: точное имя из списка существующих товаров в базе (если совпадает) или null.\n"

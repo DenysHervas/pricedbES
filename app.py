@@ -8,12 +8,20 @@ from dotenv import load_dotenv
 
 from db import (
     DEFAULT_CATEGORY,
+    DEFAULT_COLUMN_WIDTHS,
+    DELETE_COLUMN,
+    MAX_COLUMN_WIDTH_PX,
+    MIN_COLUMN_WIDTH_PX,
+    REQUIRED_COLUMNS,
     apply_editor_changes,
     clear_worksheet_cache,
     export_df_to_excel_bytes,
     get_all_items_df,
     get_catalog_context,
     get_config,
+    get_ui_column_widths,
+    normalize_supplier,
+    save_ui_column_widths,
     upsert_items,
 )
 from parser import (
@@ -52,6 +60,11 @@ def _bootstrap_app() -> bool:
 @st.cache_data(ttl=60, show_spinner="Загрузка данных из Google Таблицы...")
 def load_items_cached(persist_missing_ids: bool = False) -> pd.DataFrame:
     return get_all_items_df(include_id=True, persist_missing_ids=persist_missing_ids)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_column_widths_cached() -> dict:
+    return get_ui_column_widths()
 
 
 _bootstrap_app()
@@ -171,12 +184,14 @@ with st.sidebar:
     if st.button("Обновить из Google Таблицы", width="stretch"):
         clear_worksheet_cache()
         load_items_cached.clear()
+        load_column_widths_cached.clear()
         st.session_state["editor_nonce"] += 1
         st.rerun()
 
 is_admin = bool(st.session_state["is_admin"])
 
-# ----------------- FLASH MESSAGE -----------------
+# ----------------- FLASH MESSAGE (FIXED SLOT TO PREVENT TAB RESET) -----------------
+flash_slot = st.empty()
 flash = st.session_state.pop("flash_message", None)
 if flash:
     level = flash.get("level", "info")
@@ -186,14 +201,15 @@ if flash:
     if details:
         message_body = text + "\n\n" + "\n".join(f"- {item}" for item in details)
 
-    if level == "success":
-        st.success(message_body)
-    elif level == "warning":
-        st.warning(message_body)
-    elif level == "error":
-        st.error(message_body)
-    else:
-        st.info(message_body)
+    with flash_slot.container():
+        if level == "success":
+            st.success(message_body)
+        elif level == "warning":
+            st.warning(message_body)
+        elif level == "error":
+            st.error(message_body)
+        else:
+            st.info(message_body)
 
 # ----------------- HEADER & KPI -----------------
 st.title("База закупочных цен")
@@ -313,10 +329,36 @@ if selected_currencies:
         filtered_df["Валюта"].fillna("").astype(str).str.strip().isin(selected_currencies)
     ]
 
-READONLY_COLUMN_CONFIG = {
-    "Цена без НДС": st.column_config.NumberColumn("Цена без НДС", format="%.2f"),
-    "Цена с НДС": st.column_config.NumberColumn("Цена с НДС", format="%.2f"),
-}
+col_widths = load_column_widths_cached()
+
+
+def _build_readonly_column_config(widths: dict) -> dict:
+    return {
+        "Дата изменения": st.column_config.TextColumn(
+            "Дата изменения", width=widths["Дата изменения"]
+        ),
+        "Поставщик": st.column_config.TextColumn(
+            "Поставщик", width=widths["Поставщик"]
+        ),
+        "Категория": st.column_config.TextColumn(
+            "Категория", width=widths["Категория"]
+        ),
+        "Наименование позиции": st.column_config.TextColumn(
+            "Наименование позиции", width=widths["Наименование позиции"]
+        ),
+        "Ед. изм.": st.column_config.TextColumn(
+            "Ед. изм.", width=widths["Ед. изм."]
+        ),
+        "Цена без НДС": st.column_config.NumberColumn(
+            "Цена без НДС", format="%.2f", width=widths["Цена без НДС"]
+        ),
+        "Цена с НДС": st.column_config.NumberColumn(
+            "Цена с НДС", format="%.2f", width=widths["Цена с НДС"]
+        ),
+        "Валюта": st.column_config.TextColumn(
+            "Валюта", width=widths["Валюта"]
+        ),
+    }
 
 
 def render_registry_table(df: pd.DataFrame, total_count: int) -> None:
@@ -325,7 +367,7 @@ def render_registry_table(df: pd.DataFrame, total_count: int) -> None:
         display_df,
         width="stretch",
         hide_index=True,
-        column_config=READONLY_COLUMN_CONFIG,
+        column_config=_build_readonly_column_config(col_widths),
     )
     st.caption(f"Показано {len(df)} из {total_count}")
 
@@ -394,6 +436,57 @@ else:
                         st.session_state["custom_categories"].append(cleaned_new_cat)
                     st.rerun()
 
+        with st.expander("Ширина столбцов (сохраняется для всех пользователей)", expanded=False):
+            with st.form("column_widths_form"):
+                width_inputs = {}
+                w_cols_top = st.columns(4)
+                w_cols_bot = st.columns(4)
+                for idx_col, col_name in enumerate(REQUIRED_COLUMNS):
+                    target_col = w_cols_top[idx_col] if idx_col < 4 else w_cols_bot[idx_col - 4]
+                    with target_col:
+                        width_inputs[col_name] = st.number_input(
+                            f"{col_name} (px)",
+                            min_value=MIN_COLUMN_WIDTH_PX,
+                            max_value=MAX_COLUMN_WIDTH_PX,
+                            value=int(col_widths.get(col_name, DEFAULT_COLUMN_WIDTHS[col_name])),
+                            step=10,
+                            key=f"col_width_input_{idx_col}_{st.session_state['editor_nonce']}",
+                        )
+                w_btn_col1, w_btn_col2, _ = st.columns([2, 2, 4])
+                with w_btn_col1:
+                    save_widths_clicked = st.form_submit_button(
+                        "Сохранить ширину столбцов",
+                        type="primary",
+                        width="stretch",
+                    )
+                with w_btn_col2:
+                    reset_widths_clicked = st.form_submit_button(
+                        "Сбросить по умолчанию",
+                        width="stretch",
+                    )
+
+            if save_widths_clicked or reset_widths_clicked:
+                try:
+                    target_widths = (
+                        dict(DEFAULT_COLUMN_WIDTHS)
+                        if reset_widths_clicked
+                        else width_inputs
+                    )
+                    save_ui_column_widths(target_widths)
+                    load_column_widths_cached.clear()
+                    st.session_state["editor_nonce"] += 1
+                    st.session_state["flash_message"] = {
+                        "level": "success",
+                        "text": (
+                            "Ширина столбцов сброшена по умолчанию и сохранена."
+                            if reset_widths_clicked
+                            else "Ширина столбцов сохранена в Google Таблице."
+                        ),
+                    }
+                    st.rerun()
+                except Exception as err:
+                    st.error(f"Не удалось сохранить ширину столбцов: {err}")
+
         sorted_all_categories = sorted(
             {
                 *BASE_CATEGORIES,
@@ -406,27 +499,53 @@ else:
 
         editor_column_config = {
             "id": None,
-            "Дата изменения": st.column_config.TextColumn("Дата изменения", disabled=True),
+            DELETE_COLUMN: st.column_config.CheckboxColumn(
+                DELETE_COLUMN,
+                help="Отметьте строки для полного удаления при нажатии «Сохранить изменения»",
+                default=False,
+                width=75,
+            ),
+            "Дата изменения": st.column_config.TextColumn(
+                "Дата изменения",
+                disabled=True,
+                width=col_widths["Дата изменения"],
+            ),
+            "Поставщик": st.column_config.TextColumn(
+                "Поставщик",
+                width=col_widths["Поставщик"],
+            ),
             "Категория": st.column_config.SelectboxColumn(
                 "Категория",
                 options=sorted_all_categories,
                 required=True,
                 default=DEFAULT_CATEGORY,
+                width=col_widths["Категория"],
+            ),
+            "Наименование позиции": st.column_config.TextColumn(
+                "Наименование позиции",
+                width=col_widths["Наименование позиции"],
+            ),
+            "Ед. изм.": st.column_config.TextColumn(
+                "Ед. изм.",
+                width=col_widths["Ед. изм."],
             ),
             "Цена без НДС": st.column_config.NumberColumn(
                 "Цена без НДС",
                 min_value=0.0,
                 format="%.2f",
+                width=col_widths["Цена без НДС"],
             ),
             "Цена с НДС": st.column_config.NumberColumn(
                 "Цена с НДС",
                 min_value=0.0,
                 format="%.2f",
+                width=col_widths["Цена с НДС"],
             ),
             "Валюта": st.column_config.SelectboxColumn(
                 "Валюта",
                 options=sorted_all_currencies,
                 default="UAH",
+                width=col_widths["Валюта"],
             ),
         }
 
@@ -444,60 +563,41 @@ else:
 
         snapshot_key = f"editor_snapshot_{filter_sig}"
         editor_key = f"price_data_editor_{filter_sig}"
-        discarded_unsaved = False
         for stale_key in list(st.session_state.keys()):
-            if stale_key.startswith("price_data_editor_") and stale_key != editor_key:
-                stale_state = st.session_state.get(stale_key)
-                if isinstance(stale_state, dict) and (
-                    stale_state.get("edited_rows")
-                    or stale_state.get("added_rows")
-                    or stale_state.get("deleted_rows")
-                ):
-                    discarded_unsaved = True
+            if (
+                stale_key.startswith("price_data_editor_") and stale_key != editor_key
+            ) or (
+                stale_key.startswith("editor_snapshot_") and stale_key != snapshot_key
+            ):
                 del st.session_state[stale_key]
-            elif stale_key.startswith("editor_snapshot_") and stale_key != snapshot_key:
-                del st.session_state[stale_key]
-
-        if discarded_unsaved:
-            st.warning(
-                "Фильтры были изменены — несохранённые правки в редакторе сброшены. "
-                "Нажимайте «Сохранить изменения» перед сменой фильтров."
-            )
 
         if snapshot_key not in st.session_state:
             snapshot_df = filtered_df.reset_index(drop=True).copy()
             st.session_state[snapshot_key] = {"df": snapshot_df}
 
         editor_base_df = st.session_state[snapshot_key]["df"]
+        editor_input_df = editor_base_df.copy()
+        insert_pos = 1 if "id" in editor_input_df.columns else 0
+        editor_input_df.insert(insert_pos, DELETE_COLUMN, False)
+
         st.caption(
             f"Открыто записей в редакторе: {len(editor_base_df)}. "
-            "При изменении только одной цены (без НДС или с НДС) вторая пересчитывается автоматически по ставке 20% при сохранении."
+            "Чтобы полностью удалить строки, отметьте флажок «Удалить» (или выберите строки слева и нажмите Delete) "
+            "и нажмите «Сохранить изменения». При изменении одной цены вторая пересчитывается по НДС 20%."
         )
 
-        edited_df = st.data_editor(
-            editor_base_df,
-            num_rows="dynamic",
-            hide_index=True,
-            width="stretch",
-            column_config=editor_column_config,
-            key=editor_key,
-        )
-
-        editor_delta = st.session_state.get(editor_key)
-        pending_edits_count = 0
-        if isinstance(editor_delta, dict):
-            pending_edits_count = (
-                len(editor_delta.get("edited_rows") or {})
-                + len(editor_delta.get("added_rows") or [])
-                + len(editor_delta.get("deleted_rows") or [])
+        with st.form(f"manual_editor_form_{filter_sig}"):
+            edited_df = st.data_editor(
+                editor_input_df,
+                num_rows="dynamic",
+                hide_index=True,
+                width="stretch",
+                column_config=editor_column_config,
+                key=editor_key,
             )
-        if pending_edits_count > 0:
-            st.info(
-                f"Есть несохранённые правки ({pending_edits_count}). "
-                "Сохраните их перед сменой фильтров."
-            )
+            save_clicked = st.form_submit_button("Сохранить изменения", type="primary")
 
-        if st.button("Сохранить изменения", type="primary"):
+        if save_clicked:
             try:
                 stats = apply_editor_changes(editor_base_df, edited_df)
                 total_changes = stats["inserted"] + stats["updated"] + stats["deleted"]
@@ -572,9 +672,9 @@ else:
                 st.error("Укажите название поставщика или выберите режим «Авто (из документа)».")
             else:
                 if selected_upload_supplier == "Указать нового...":
-                    override_supplier = new_upload_supplier.strip()
+                    override_supplier = normalize_supplier(new_upload_supplier)
                 elif selected_upload_supplier != "Авто (из документа)":
-                    override_supplier = selected_upload_supplier
+                    override_supplier = normalize_supplier(selected_upload_supplier)
                 else:
                     override_supplier = None
 

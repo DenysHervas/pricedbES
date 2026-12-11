@@ -13,7 +13,22 @@ from rapidfuzz import fuzz, process
 DB_PATH = "google_sheets"
 DEFAULT_CATEGORY = "Без категории"
 FALLBACK_CATEGORY = "Прочее"
+DELETE_COLUMN = "Удалить"
+SETTINGS_WORKSHEET_NAME = "_ui_settings"
 GOOGLE_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+
+MIN_COLUMN_WIDTH_PX = 60
+MAX_COLUMN_WIDTH_PX = 800
+DEFAULT_COLUMN_WIDTHS: Dict[str, int] = {
+    "Дата изменения": 120,
+    "Поставщик": 220,
+    "Категория": 220,
+    "Наименование позиции": 380,
+    "Ед. изм.": 85,
+    "Цена без НДС": 125,
+    "Цена с НДС": 125,
+    "Валюта": 85,
+}
 
 REQUIRED_COLUMNS = [
     "Дата изменения",
@@ -88,7 +103,35 @@ _CURRENCY_ALIASES = {
     "₽": "RUB",
 }
 
+_TOV_FULL_RE = re.compile(
+    r"(?<!\w)товар[ие]\w{0,3}[сц]тво\s+з\s+обмежен{1,2}ою\s+відповідальн[іо]ст[ь]?ю(?!\w)",
+    re.IGNORECASE | re.UNICODE,
+)
+_TOV_SHORT_RE = re.compile(
+    r"(?<!\w)(?:т\.?\s*з\.?\s*о\.?\s*в\.?|т\.?\s*о\.?\s*в\.?)(?=\s|[\"'«„“”]|$)",
+    re.IGNORECASE | re.UNICODE,
+)
+_FANCY_QUOTES_RE = re.compile(r"[«»„“”]")
+
 T = TypeVar("T")
+
+
+def normalize_supplier(val: Any) -> str:
+    """Normalizes supplier names, shortening Ukrainian LLC full form (and typos) to 'ТОВ'."""
+    if val is None:
+        return ""
+    if not isinstance(val, str) and pd.isna(val):
+        return ""
+    text = str(val).strip()
+    if not text:
+        return ""
+    text = _FANCY_QUOTES_RE.sub('"', text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = _TOV_FULL_RE.sub("ТОВ", text)
+    text = _TOV_SHORT_RE.sub("ТОВ", text)
+    text = re.sub(r'(?<!\w)ТОВ"', 'ТОВ "', text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
 
 
 def normalize_item_key(name: str) -> str:
@@ -302,6 +345,138 @@ def get_worksheet(
     if use_cache:
         _WORKSHEET_CACHE[cache_key] = (now, ws)
     return ws
+
+
+def _get_settings_worksheet(
+    create_if_missing: bool = False,
+    sheet_id: Optional[str] = None,
+) -> Optional[Any]:
+    """Opens the dedicated UI settings worksheet without modifying the main data sheet."""
+    effective_sheet_id = (sheet_id or get_config("GOOGLE_SHEET_ID")).strip()
+    if not effective_sheet_id:
+        return None
+
+    cred_sig = (
+        os.getenv("GOOGLE_CREDENTIALS_FILE", "").strip()
+        or str(len(os.getenv("GOOGLE_CREDENTIALS_JSON", "")))
+    )
+    cache_key = (effective_sheet_id, SETTINGS_WORKSHEET_NAME, cred_sig)
+    now = time.monotonic()
+
+    if cache_key in _WORKSHEET_CACHE:
+        cached_at, cached_ws = _WORKSHEET_CACHE[cache_key]
+        if now - cached_at < _WORKSHEET_CACHE_TTL_SEC:
+            return cached_ws
+
+    def _open_settings() -> Optional[Any]:
+        client = _get_gspread_client()
+        spreadsheet = client.open_by_key(effective_sheet_id)
+        try:
+            return spreadsheet.worksheet(SETTINGS_WORKSHEET_NAME)
+        except Exception as err:
+            if err.__class__.__name__ == "WorksheetNotFound":
+                if not create_if_missing:
+                    return None
+                ws_new = spreadsheet.add_worksheet(
+                    title=SETTINGS_WORKSHEET_NAME,
+                    rows=20,
+                    cols=2,
+                )
+                ws_new.update(
+                    values=[["key", "value"]],
+                    range_name="A1:B1",
+                    value_input_option="RAW",
+                )
+                return ws_new
+            raise
+
+    ws = _with_gsheets_retry(_open_settings)
+    if ws is not None:
+        _WORKSHEET_CACHE[cache_key] = (now, ws)
+    return ws
+
+
+def _sanitize_column_widths(raw_widths: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    result = dict(DEFAULT_COLUMN_WIDTHS)
+    if not isinstance(raw_widths, dict):
+        return result
+    for col in REQUIRED_COLUMNS:
+        if col in raw_widths:
+            try:
+                val = int(round(float(raw_widths[col])))
+                result[col] = max(MIN_COLUMN_WIDTH_PX, min(MAX_COLUMN_WIDTH_PX, val))
+            except (TypeError, ValueError):
+                pass
+    return result
+
+
+def get_ui_column_widths(
+    worksheet: Optional[Any] = None,
+    sheet_id: Optional[str] = None,
+) -> Dict[str, int]:
+    """Loads saved table column widths (px) from the _ui_settings sheet, falling back to defaults."""
+    try:
+        ws = (
+            worksheet
+            if worksheet is not None
+            else _get_settings_worksheet(create_if_missing=False, sheet_id=sheet_id)
+        )
+        if ws is None:
+            return dict(DEFAULT_COLUMN_WIDTHS)
+        rows = _with_gsheets_retry(ws.get_all_values)
+        for row in rows[1:] if len(rows) > 1 else rows:
+            if len(row) >= 2 and str(row[0]).strip() == "column_widths":
+                parsed = json.loads(str(row[1]))
+                return _sanitize_column_widths(parsed)
+    except Exception:
+        pass
+    return dict(DEFAULT_COLUMN_WIDTHS)
+
+
+def save_ui_column_widths(
+    widths: Dict[str, Any],
+    worksheet: Optional[Any] = None,
+    sheet_id: Optional[str] = None,
+) -> Dict[str, int]:
+    """Persists table column widths (px) to the _ui_settings worksheet in Google Sheets."""
+    clean_widths = _sanitize_column_widths(widths)
+    ws = (
+        worksheet
+        if worksheet is not None
+        else _get_settings_worksheet(create_if_missing=True, sheet_id=sheet_id)
+    )
+    if ws is None:
+        raise ValueError(
+            "GOOGLE_SHEET_ID не задан. Невозможно сохранить настройки ширины столбцов."
+        )
+
+    existing_rows = _with_gsheets_retry(ws.get_all_values)
+    kv_rows: List[List[str]] = []
+    found = False
+    start_idx = 1 if (existing_rows and existing_rows[0] and str(existing_rows[0][0]).strip() == "key") else 0
+    for row in existing_rows[start_idx:]:
+        if not row or not str(row[0]).strip():
+            continue
+        k = str(row[0]).strip()
+        v = str(row[1]) if len(row) > 1 else ""
+        if k == "column_widths":
+            kv_rows.append(["column_widths", json.dumps(clean_widths, ensure_ascii=False)])
+            found = True
+        else:
+            kv_rows.append([k, v])
+    if not found:
+        kv_rows.append(["column_widths", json.dumps(clean_widths, ensure_ascii=False)])
+
+    matrix = [["key", "value"]] + kv_rows
+    _ensure_grid_capacity(ws, len(matrix), 2)
+    _with_gsheets_retry(
+        lambda: ws.update(
+            values=matrix,
+            range_name=f"A1:B{len(matrix)}",
+            value_input_option="RAW",
+        )
+    )
+    return clean_widths
 
 
 def _parse_human_float(
@@ -529,7 +704,7 @@ def _read_sheet_state(
             "sheet_row": row_offset + 1,
             "id": parsed_id,
             "updated_at": _clean_str(_get_cell(raw_row, col_map.get("Дата изменения"))),
-            "supplier": _clean_str(_get_cell(raw_row, col_map.get("Поставщик"))),
+            "supplier": normalize_supplier(_get_cell(raw_row, col_map.get("Поставщик"))),
             "category": normalize_category(
                 _get_cell(raw_row, col_map.get("Категория")), DEFAULT_CATEGORY
             ),
@@ -784,7 +959,7 @@ def _apply_upsert_in_memory(
             or str(item_dict.get("raw_item_name") or "").strip()
         )
 
-        incoming_supplier = str(item_dict.get("supplier") or "").strip()
+        incoming_supplier = normalize_supplier(item_dict.get("supplier"))
         incoming_category = normalize_category(
             item_dict.get("category"), DEFAULT_CATEGORY
         )
@@ -820,7 +995,7 @@ def _apply_upsert_in_memory(
             existing_category = normalize_category(
                 existing_rec["category"], DEFAULT_CATEGORY
             )
-            existing_supplier = str(existing_rec["supplier"] or "").strip()
+            existing_supplier = normalize_supplier(existing_rec["supplier"])
             existing_currency = normalize_currency(
                 existing_rec["currency"], default=""
             )
@@ -998,12 +1173,18 @@ def apply_editor_changes(
         for _, row in original_df.iterrows():
             rid = _parse_row_id(row.get("id"))
             if rid is not None:
+                orig_unit_raw = _clean_str(row.get("Ед. изм."))
+                orig_unit_norm = (
+                    (normalize_unit(orig_unit_raw, default=orig_unit_raw) or orig_unit_raw)
+                    if orig_unit_raw
+                    else ""
+                )
                 orig_by_id[rid] = {
                     "updated_at": _clean_str(row.get("Дата изменения")),
-                    "supplier": _clean_str(row.get("Поставщик")),
+                    "supplier": normalize_supplier(row.get("Поставщик")),
                     "category": normalize_category(row.get("Категория"), DEFAULT_CATEGORY),
                     "item_name": _clean_str(row.get("Наименование позиции")),
-                    "unit": _clean_str(row.get("Ед. изм.")),
+                    "unit": orig_unit_norm,
                     "price_no_vat": _clean_float(row.get("Цена без НДС"), "Цена без НДС"),
                     "price_with_vat": _clean_float(row.get("Цена с НДС"), "Цена с НДС"),
                     "currency": normalize_currency(row.get("Валюта"), default=""),
@@ -1014,10 +1195,30 @@ def apply_editor_changes(
     updates_by_id: Dict[int, Dict[str, Any]] = {}
     inserts: List[Dict[str, Any]] = []
 
+    has_delete_col = DELETE_COLUMN in edited_df.columns
+
     for _, row in edited_df.iterrows():
         rid = _parse_row_id(row.get("id")) if "id" in edited_df.columns else None
+
+        if has_delete_col:
+            del_val = row.get(DELETE_COLUMN)
+            if del_val is not None and not pd.isna(del_val) and bool(del_val):
+                continue
+
         item_name = _clean_str(row.get("Наименование позиции"))
+        supplier = normalize_supplier(row.get("Поставщик"))
+        edit_no_vat = _clean_float(row.get("Цена без НДС"), "Цена без НДС")
+        edit_with_vat = _clean_float(row.get("Цена с НДС"), "Цена с НДС")
+
         if not item_name:
+            # Silently ignore accidentally added completely blank rows at the bottom
+            if (
+                (rid is None or rid not in orig_by_id)
+                and not supplier
+                and edit_no_vat is None
+                and edit_with_vat is None
+            ):
+                continue
             raise ValueError("Наименование позиции не может быть пустым.")
 
         name_key = item_name.casefold()
@@ -1025,11 +1226,8 @@ def apply_editor_changes(
             raise ValueError(f"Обнаружен дубликат наименования позиции: «{item_name}».")
         seen_names[name_key] = item_name
 
-        supplier = _clean_str(row.get("Поставщик"))
         category = normalize_category(row.get("Категория"), DEFAULT_CATEGORY)
         unit = normalize_unit(row.get("Ед. изм."), default="шт") or "шт"
-        edit_no_vat = _clean_float(row.get("Цена без НДС"), "Цена без НДС")
-        edit_with_vat = _clean_float(row.get("Цена с НДС"), "Цена с НДС")
         if edit_no_vat is not None and edit_no_vat < 0:
             raise ValueError(f"Цена без НДС не может быть отрицательной: {edit_no_vat}.")
         if edit_with_vat is not None and edit_with_vat < 0:
